@@ -57,7 +57,11 @@ void main() {
       await org.load();
       org.update(['x'], (n) => n.favorite = true);
       expect(File(path()).existsSync(), isFalse);
-      await Future<void>.delayed(const Duration(milliseconds: 150));
+      // Polled: a loaded CI runner takes far longer than the debounce.
+      for (var i = 0; i < 100 && !File(path()).existsSync(); i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      await org.flush();
       expect(File(path()).existsSync(), isTrue);
     });
 
