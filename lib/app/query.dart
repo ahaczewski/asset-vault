@@ -66,6 +66,10 @@ class Query {
 
   /// Only assets with all of these [AssetFlag] bits.
   int flags = 0;
+
+  /// Hides assets whose vault builds are all current ([AssetFlag.inVault]
+  /// without [AssetFlag.update]).
+  bool hideCurrent = false;
   bool showHidden = false;
   SortBy sort = SortBy.title;
 
@@ -79,7 +83,8 @@ class Query {
       category != null ||
       tag != null ||
       favoritesOnly ||
-      flags != 0;
+      flags != 0 ||
+      hideCurrent;
 }
 
 /// Lowercase search words of [text].
@@ -100,6 +105,10 @@ bool assetMatches(
   int flags = 0,
 ]) {
   if (flags & q.flags != q.flags) return false;
+  if (q.hideCurrent &&
+      flags & (AssetFlag.inVault | AssetFlag.update) == AssetFlag.inVault) {
+    return false;
+  }
   if (!q.showHidden && (notes?.hidden ?? false)) return false;
   if (q.favoritesOnly && !(notes?.favorite ?? false)) return false;
   if (q.account != null && !a.byAccount.containsKey(q.account)) return false;

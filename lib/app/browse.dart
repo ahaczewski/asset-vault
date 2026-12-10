@@ -86,7 +86,8 @@ class Browse extends ChangeNotifier {
       ..category = null
       ..tag = null
       ..favoritesOnly = false
-      ..flags = 0;
+      ..flags = 0
+      ..hideCurrent = false;
   });
 
   /// Selects [index] of [results]. With [toggle] (Cmd/Ctrl-click) flips it in

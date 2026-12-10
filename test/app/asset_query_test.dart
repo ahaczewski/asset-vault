@@ -197,6 +197,31 @@ void main() {
       expect(withFlags(AssetFlag.installed), isEmpty);
     });
 
+    test('hide downloaded: in the vault and current is hidden, an update '
+        'keeps it shown', () {
+      final flags = {
+        assets[0].key: AssetFlag.inVault | AssetFlag.update,
+        assets[1].key: AssetFlag.inVault | AssetFlag.installed,
+        assets[2].key: AssetFlag.downloading,
+      };
+      List<String> shown(Query q) => [
+        for (final a in assets)
+          if (assetMatches(a, q, null, const [], flags[a.key] ?? 0))
+            a.item.assetId,
+      ];
+      expect(shown(Query()..hideCurrent = true), ['1', '3']);
+      expect(shown(Query()), ['1', '2', '3']);
+      expect((Query()..hideCurrent = true).hasFilters, isTrue);
+      expect(
+        shown(
+          Query()
+            ..hideCurrent = true
+            ..flags = AssetFlag.inVault,
+        ),
+        ['1'],
+      );
+    });
+
     test('sort', () {
       List<String> by(SortBy s) =>
           sortAssets(assets, s).map((a) => a.item.assetId).toList();

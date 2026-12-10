@@ -121,6 +121,12 @@ class Sidebar extends StatelessWidget {
                 onTap: () => browse.update((q) => q.flags ^= flag),
               ),
             _Item(
+              label: 'Hide downloaded',
+              icon: Icons.download_done,
+              selected: q.hideCurrent,
+              onTap: () => browse.update((q) => q.hideCurrent = !q.hideCurrent),
+            ),
+            _Item(
               label: 'Downloads and vault...',
               icon: Icons.download_outlined,
               onTap: () => showDownloadsDialog(context, tab: 1),
