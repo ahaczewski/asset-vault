@@ -12,7 +12,7 @@ CI (`ci.yml`) runs the same builds on every push to `main` and on pull requests;
 
 ## Windows installer
 
-`windows/installer/AssetVault.iss` (Inno Setup 6, preinstalled on the `windows-latest` runner) packs the whole `build\windows\x64\runner\Release` folder. The build job copies the VC++ runtime DLLs (`msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`) from the runner's Visual Studio into that folder first, so neither the installer nor the portable zip needs the VC++ redistributable. It installs per user without admin rights by default (the first page offers all users), leaves `%APPDATA%\AssetVault` and the vault alone on uninstall, and keeps the fixed `AppId` so upgrades replace the old install.
+`windows/installer/AssetVault.iss` (Inno Setup 6, preinstalled on the `windows-2022` runner) packs the whole `build\windows\x64\runner\Release` folder. The build job copies the VC++ runtime DLLs (`msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`) from the runner's Visual Studio into that folder first, so neither the installer nor the portable zip needs the VC++ redistributable. It installs per user without admin rights by default (the first page offers all users), leaves `%APPDATA%\AssetVault` and the vault alone on uninstall, and keeps the fixed `AppId` so upgrades replace the old install.
 
 It is an EXE, not an MSI: Inno Setup is preinstalled on the runners and needs no WiX authoring.
 
