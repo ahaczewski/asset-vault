@@ -73,7 +73,7 @@ Design notes: [docs/architecture.md](docs/architecture.md). Epic and Fab API not
 - No code signing on either platform, and none planned (see Install): the source is here to inspect and build.
 - Login uses Epic's paste-the-code flow; if Epic retires it, logins stop working until the app follows.
 - Only Unreal Engine builds are handled, not Fab's other file formats (FBX and the like).
-- Engines are found through the Epic launcher's install list; source builds registered only in the Windows registry are not found.
+- Source builds are found through the Windows registry, or by the project sitting inside the engine folder. On macOS only the latter works: builds registered in `Install.ini` are not found, and the app asks for the engine version instead.
 - Search is a plain substring match on title, seller, category and tag, without ranking.
 - The detail panel shows one image per asset, not the listing's gallery.
 - A project created from a complete project keeps the original project name.

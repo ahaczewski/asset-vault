@@ -242,7 +242,7 @@ Future<void> _installToProject(
     if (!ctx.mounted) return;
     engine = await askEngine(
       ctx,
-      '${project.name} uses a source build. Which engine version is it?',
+      'The engine of ${project.name} was not found. Which version is it?',
       engineVersionsOf(item),
     );
     if (engine == null) return;
@@ -378,7 +378,7 @@ Future<void> _pack(
 }
 
 /// Downloads [choice] if needed and copies the plugin into an engine the
-/// user picks (launcher engines or a folder).
+/// user picks (launcher engines, registered source builds or a folder).
 Future<void> installToEngine(
   BuildContext context,
   Asset asset,
@@ -411,7 +411,7 @@ Future<void> installToEngine(
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 8),
             child: Text(
-              'No launcher engine matches this build '
+              'No installed engine matches this build '
               '(${version.engineVersions.map(engineLabel).join(', ')}).',
             ),
           ),

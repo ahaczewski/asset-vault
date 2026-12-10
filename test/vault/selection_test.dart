@@ -110,7 +110,7 @@ void main() {
     Future<UProject> project(Object json) async {
       final f = File(p.join(tmp.path, 'G.uproject'));
       await f.writeAsString(json is String ? json : jsonEncode(json));
-      return readUProject(f.path);
+      return readUProject(f.path, builds: {});
     }
 
     test('readUProject', () async {
@@ -132,6 +132,96 @@ void main() {
       );
     });
 
+    Future<String> engine(String name, Object version) async {
+      final f = File(
+        p.join(tmp.path, name, 'Engine', 'Build', 'Build.version'),
+      );
+      await f.create(recursive: true);
+      await f.writeAsString(version is String ? version : jsonEncode(version));
+      return p.join(tmp.path, name);
+    }
+
+    test('readUProject finds the version of a source build', () async {
+      final e58 = await engine('E58', {'MajorVersion': 5, 'MinorVersion': 8});
+      final e56 = await engine('E56', {'MajorVersion': 5, 'MinorVersion': 6});
+      final bad = await engine('Bad', '{oops');
+      final builds = {
+        '{A}': e58,
+        '5.6-custom': e56,
+        '{BAD}': bad,
+        '{GONE}': p.join(tmp.path, 'gone'),
+      };
+      Future<String?> via(String assoc, [Map<String, String>? b]) async {
+        final f = File(p.join(tmp.path, 'G.uproject'));
+        await f.writeAsString(jsonEncode({'EngineAssociation': assoc}));
+        return (await readUProject(f.path, builds: b ?? builds)).engineVersion;
+      }
+
+      expect(await via('{A}'), 'UE_5.8');
+      expect(await via('5.6-custom'), 'UE_5.6');
+      expect(await via('{BAD}'), isNull);
+      expect(await via('{GONE}'), isNull);
+      expect(await via('{UNKNOWN}'), isNull);
+      expect(await via('{A}', {}), isNull);
+      expect(await via('5.4'), 'UE_5.4', reason: 'no lookup for a version');
+
+      // An empty association means the project sits in the engine tree.
+      final inTree = File(p.join(e58, 'Games', 'G', 'G.uproject'));
+      await inTree.create(recursive: true);
+      await inTree.writeAsString('{"EngineAssociation": ""}');
+      expect(
+        (await readUProject(inTree.path, builds: {})).engineVersion,
+        'UE_5.8',
+      );
+      final inBad = File(p.join(bad, 'G', 'G.uproject'));
+      await inBad.create(recursive: true);
+      await inBad.writeAsString('{}');
+      expect(
+        (await readUProject(inBad.path, builds: {})).engineVersion,
+        isNull,
+      );
+    });
+
+    test('registeredBuilds reads the registry', () {
+      final builds = registeredBuilds();
+      if (!Platform.isWindows) expect(builds, isEmpty);
+      for (final root in builds.values) {
+        expect(p.isAbsolute(root), isTrue, reason: root);
+      }
+    });
+
+    test('installedEngines adds registered source builds', () async {
+      final e58 = await engine('E58', {'MajorVersion': 5, 'MinorVersion': 8});
+      final dat = File(p.join(tmp.path, 'LauncherInstalled.dat'));
+      await dat.writeAsString(
+        jsonEncode({
+          'InstallationList': [
+            {'InstallLocation': '/E/UE_5.10', 'AppName': 'UE_5.10'},
+          ],
+        }),
+      );
+      final builds = {
+        '{A}': e58,
+        'same engine': e58,
+        '{GONE}': p.join(tmp.path, 'gone'),
+      };
+      expect(
+        (await installedEngines(
+          datPath: dat.path,
+          builds: builds,
+        )).map((e) => (e.version, e.location, e.appVersion)),
+        [('UE_5.8', e58, ''), ('UE_5.10', '/E/UE_5.10', '')],
+      );
+      expect(
+        (await installedEngines(
+          datPath: p.join(tmp.path, 'none'),
+          builds: builds,
+        )).map((e) => e.location),
+        [e58],
+        reason: 'source builds without the launcher',
+      );
+    });
+
     test('installedEngines skips plugins and sorts', () async {
       final dat = File(p.join(tmp.path, 'LauncherInstalled.dat'));
       await dat.writeAsString(
@@ -149,17 +239,17 @@ void main() {
           ],
         }),
       );
-      final engines = await installedEngines(datPath: dat.path);
+      final engines = await installedEngines(datPath: dat.path, builds: {});
       expect(engines.map((e) => (e.version, e.location)), [
         ('UE_5.7', '/E/UE_5.7'),
         ('UE_5.10', '/E/UE_5.10'),
       ]);
       expect(
-        await installedEngines(datPath: p.join(tmp.path, 'none')),
+        await installedEngines(datPath: p.join(tmp.path, 'none'), builds: {}),
         isEmpty,
       );
       await dat.writeAsString('{"InstallationList": null}');
-      expect(await installedEngines(datPath: dat.path), isEmpty);
+      expect(await installedEngines(datPath: dat.path, builds: {}), isEmpty);
     });
 
     test('launcherInstalledPath', () {
