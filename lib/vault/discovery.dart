@@ -29,9 +29,9 @@ class UProject {
 /// missing and [FormatException] when it is not a JSON object.
 ///
 /// The engine version comes from `EngineAssociation` when that is a version;
-/// from the engine tree the project sits in when it is empty; else from the
-/// source build registered under that name in [builds] (default
-/// [registeredBuilds]).
+/// from the engine tree the project sits in (its own folder or one above)
+/// when it is empty; else from the source build registered under that name
+/// in [builds] (default [registeredBuilds]).
 Future<UProject> readUProject(
   String path, {
   Map<String, String>? builds,
@@ -43,9 +43,11 @@ Future<UProject> readUProject(
   var version = normalizeEngineVersion(assoc);
   if (version == null && assoc.isEmpty) {
     var dir = p.dirname(p.absolute(path));
-    while (version == null && p.dirname(dir) != dir) {
-      dir = p.dirname(dir);
+    for (;;) {
       version = await engineVersionAt(dir);
+      final up = p.dirname(dir);
+      if (version != null || up == dir) break;
+      dir = up;
     }
   } else if (version == null) {
     final root = (builds ?? registeredBuilds())[assoc];
@@ -131,8 +133,8 @@ Map<String, String> registeredBuilds() {
   final close = advapi32
       .lookupFunction<Int32 Function(IntPtr), int Function(int)>('RegCloseKey');
 
-  // shortcut: names and paths longer than 1023 characters are skipped, grow
-  // the buffers on ERROR_MORE_DATA if one ever shows up.
+  // shortcut: names and paths longer than 1023 characters are skipped, retry
+  // with larger buffers on ERROR_MORE_DATA once somebody has such a path.
   const chars = 1024;
   final mem = alloc(0x40, 24 + 4 * chars); // LPTR: zeroed
   if (mem == nullptr) return {};

@@ -173,6 +173,13 @@ void main() {
         (await readUProject(inTree.path, builds: {})).engineVersion,
         'UE_5.8',
       );
+      final atRoot = File(p.join(e56, 'G.uproject'));
+      await atRoot.writeAsString('{}');
+      expect(
+        (await readUProject(atRoot.path, builds: {})).engineVersion,
+        'UE_5.6',
+        reason: 'beside Engine/',
+      );
       final inBad = File(p.join(bad, 'G', 'G.uproject'));
       await inBad.create(recursive: true);
       await inBad.writeAsString('{}');
