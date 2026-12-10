@@ -112,14 +112,21 @@ String dataDir({Map<String, String>? environment, bool? windows}) {
   return p.posix.join(home, 'Library', 'Application Support', 'AssetVault');
 }
 
-/// Writes [json] to [path] so readers see either the old or the new content,
+/// [writeBytesAtomic] of [json] encoded as UTF-8.
+Future<void> writeJsonAtomic(
+  String path,
+  Object? json, {
+  bool private = false,
+}) => writeBytesAtomic(path, utf8.encode(jsonEncode(json)), private: private);
+
+/// Writes [bytes] to [path] so readers see either the old or the new content,
 /// never a partial file: writes a sibling temp file, then renames it over
 /// [path], retrying the rename a few times. Creates parent directories.
 /// With [private], the file gets mode 600 on POSIX before any content is
 /// written.
-Future<void> writeJsonAtomic(
+Future<void> writeBytesAtomic(
   String path,
-  Object? json, {
+  List<int> bytes, {
   bool private = false,
 }) async {
   await Directory(p.dirname(path)).create(recursive: true);
@@ -133,7 +140,7 @@ Future<void> writeJsonAtomic(
     }
   }
   try {
-    await tmp.writeAsString(jsonEncode(json), flush: true);
+    await tmp.writeAsBytes(bytes, flush: true);
     // Windows refuses to replace a file another process has open for a
     // moment (virus scanners, indexers).
     for (var i = 0; ; i++) {

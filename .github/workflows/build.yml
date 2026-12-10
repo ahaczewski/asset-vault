@@ -48,6 +48,8 @@ jobs:
         run: |
           v="${VERSION:-$(sed -n 's/^version: *\([^+ ]*\).*/\1/p' pubspec.yaml)}"
           echo "VERSION=$v" >> "$GITHUB_ENV"
+      # The only place the Keychain code runs: the other tests run on Linux and Windows.
+      - run: flutter test test/epic/safe_test.dart
       - run: flutter build macos --release
       - name: Zip
         run: ditto -c -k --keepParent build/macos/Build/Products/Release/AssetVault.app "AssetVault-$VERSION-macos.zip"

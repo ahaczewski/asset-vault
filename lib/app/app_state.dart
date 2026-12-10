@@ -36,7 +36,8 @@ class AppState {
   /// Wires the app to [dir] (see [dataDir()] for the default). [fabBase]
   /// sends downloads to a local stand-in for Epic, for probes.
   factory AppState.forDataDir(String dir, {Uri? fabBase}) {
-    final store = AccountStore(p.join(dir, 'accounts'));
+    final accounts = p.join(dir, 'accounts');
+    final store = AccountStore(accounts, safe: osSafe(accounts));
     final library = Library(store, FabClient(store), dir);
     return AppState(
       library: library,

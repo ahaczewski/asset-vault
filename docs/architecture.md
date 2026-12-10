@@ -36,7 +36,10 @@ test/        functional tests; fixtures in test/fixtures
 `ASSET_VAULT_DATA` env var if set, else macOS `~/Library/Application Support/AssetVault`, Windows `%APPDATA%\AssetVault`.
 
 ```
-accounts/<accountId>.json   raw Epic token response (file mode 600), rewritten on every refresh (rename retried; if it still fails the rotated tokens stay in memory, saving is retried on each use, and the account shows the error)
+accounts/<accountId>.dpapi  Windows: raw Epic token response encrypted with DPAPI for the current user, rewritten on every refresh (rename retried; if it still fails the rotated tokens stay in memory, saving is retried on each use, and the account shows the error)
+accounts/<accountId>.lock   serializes token refreshes of the account across processes; empty
+                            macOS keeps the token response in the login Keychain instead: generic password, service `AssetVault:<accounts folder>`, account `<accountId>`
+                            `accounts/<accountId>.json` (plain, from before the safe was used, or written by `AccountStore` without a safe) is moved into the safe on first use
 library/<accountId>.json    {fetchedAt, results: raw Fab library results}, shown at startup before the sync
 library/<accountId>.legacy.json  {fetchedAt, assets: launcher assets (namespace ue), catalog: slimmed catalog items},
                             only catalog items with an app name missing from the Fab library

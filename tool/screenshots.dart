@@ -50,7 +50,8 @@ Future<void> main() async {
     }),
   );
 
-  final store = AccountStore(p.join(real, 'accounts'));
+  final accounts = p.join(real, 'accounts');
+  final store = AccountStore(accounts, safe: osSafe(accounts));
   final library = Library(store, FabClient(store), real);
   final state = AppState(
     library: library,

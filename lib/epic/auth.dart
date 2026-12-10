@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 
 import 'common.dart';
+import 'safe.dart';
 
 const _clientId = '34a02cf8f4414e29b15921876da36f9a';
 const _clientSecret = 'daafbccc737745039dffe53d94fc76cf';
@@ -53,7 +54,7 @@ String parseAuthorizationCode(String input) {
 class Account {
   Account(this.id, this.displayName);
 
-  /// Epic account id (32 hex), also the token file name.
+  /// Epic account id (32 hex), also the key of its tokens in the store.
   final String id;
   final String? displayName;
 
@@ -61,47 +62,55 @@ class Account {
   String toString() => '$id ($displayName)';
 }
 
-/// Token store for several Epic accounts, one file per account at
-/// `<dir>/<accountId>.json` holding Epic's raw token response (mode 600).
+/// Token store for several Epic accounts: Epic's raw token response of each
+/// account, kept in a [TokenSafe].
 ///
 /// Epic rotates refresh tokens, so every refresh is persisted before the new
 /// access token is handed out (when the write fails, the tokens are kept in
 /// memory, see [saveError]), and refreshes of one account are serialized
-/// (in-process and across processes via a lock file).
+/// (in-process and across processes via a lock file in [dir]).
 class AccountStore {
-  /// [dir] is usually `<dataDir()>/accounts`. [client] and [tokenUri] are
-  /// overridable for tests.
-  AccountStore(this.dir, {http.Client? client, Uri? tokenUri})
-    : _client = client ?? http.Client(),
-      _tokenUri = tokenUri ?? epicTokenUri;
+  /// [dir] is usually `<dataDir()>/accounts`. Without [safe] the tokens are
+  /// plain files `<dir>/<accountId>.json` (mode 600). With [safe] (see
+  /// [osSafe]) they are kept there, and plain files found in [dir] are moved
+  /// into it on first use: a login from before the safe existed. [client] and
+  /// [tokenUri] are overridable for tests.
+  AccountStore(this.dir, {TokenSafe? safe, http.Client? client, Uri? tokenUri})
+    : _plain = TokenFiles(dir),
+      _moves = safe != null,
+      _client = client ?? http.Client(),
+      _tokenUri = tokenUri ?? epicTokenUri {
+    _safe = safe ?? _plain;
+  }
 
   final String dir;
+  final TokenFiles _plain;
+  late final TokenSafe _safe;
+  final bool _moves;
+  Future<void>? _moved;
   final http.Client _client;
   final Uri _tokenUri;
   static final _refreshing = <String, Future<String>>{};
 
-  // Rotated tokens whose file write failed, and why, by token file path.
-  // The file holds a refresh token Epic no longer accepts until they are
-  // saved, so they are used from memory and saving is retried on each use.
+  // Rotated tokens that could not be saved, and why, by [_key]. The safe
+  // holds a refresh token Epic no longer accepts until they are saved, so
+  // they are used from memory and saving is retried on each use.
   static final _unsaved = <String, (Map<String, dynamic>, Object)>{};
   static final _saving = <String, Future<void>>{};
 
   /// All stored accounts, sorted by id. Empty when none are stored. An
-  /// unreadable token file still lists its account, without a display name.
+  /// account whose tokens cannot be read is still listed, without a display
+  /// name. Throws what the safe throws when a plain token file cannot be
+  /// moved into it; the file is kept and moving is tried again on next use.
   Future<List<Account>> accounts() async {
-    final d = Directory(dir);
-    if (!await d.exists()) return [];
+    await _move();
     final out = <Account>[];
-    await for (final f in d.list()) {
-      final id = p.basenameWithoutExtension(f.path);
-      if (f is! File || !f.path.endsWith('.json') || !_hex32.hasMatch(id)) {
-        continue;
-      }
+    for (final id in await _safe.ids()) {
       String? name;
       try {
         name = (await _read(id))['displayName'] as String?;
       } on Object {
-        // A damaged file still lists the account; using it fails loudly.
+        // Damaged tokens still list the account; using it fails loudly.
       }
       out.add(Account(id, name));
     }
@@ -123,22 +132,24 @@ class AccountStore {
     if (id is! String || !_hex32.hasMatch(id)) {
       throw const FormatException('token response has no valid account_id');
     }
-    await writeJsonAtomic(_path(id), t, private: true);
-    _unsaved.remove(p.absolute(_path(id)));
+    await _move();
+    await _safe.write(id, jsonEncode(t));
+    _unsaved.remove(_key(id));
     return Account(id, t['displayName'] as String?);
   }
 
   /// A valid access token for [accountId], refreshed first when it expires
   /// within 10 minutes, or when it equals [rejected] (a token the server just
   /// answered 401 to). Throws [EpicApiException] when the refresh is rejected
-  /// (the user must log in again; the token file is kept), and
+  /// (the user must log in again; the stored tokens are kept), and
   /// [FileSystemException] when the account is not stored.
   Future<String> accessToken(String accountId, {String? rejected}) async {
     _checkId(accountId);
+    await _move();
     // Keyed by path and static: file locks do not exclude other stores in
     // the same process.
-    final key = p.absolute(_path(accountId));
-    if (_unsaved.containsKey(key)) await (_saving[key] ??= _save(key));
+    final key = _key(accountId);
+    if (_unsaved.containsKey(key)) await (_saving[key] ??= _save(accountId));
     final t = await _read(accountId);
     if (!_stale(t, rejected)) return t['access_token'] as String;
     return _refreshing[key] ??= _refresh(accountId, rejected).whenComplete(() {
@@ -148,21 +159,27 @@ class AccountStore {
   }
 
   /// Why the tokens of [accountId] last refreshed in this process could not
-  /// be written to its token file; null when they were. Until written they
-  /// live in memory only, and quitting loses the login.
-  Object? saveError(String accountId) =>
-      _unsaved[p.absolute(_path(accountId))]?.$2;
+  /// be saved; null when they were. Until saved they live in memory only,
+  /// and quitting loses the login.
+  Object? saveError(String accountId) => _unsaved[_key(accountId)]?.$2;
 
-  /// Forgets [accountId]: deletes its token file and lock file. A lock file
+  /// Forgets [accountId]: deletes its tokens and lock file. A lock file
   /// another process holds open (Windows) is left behind.
   Future<void> remove(String accountId) async {
     _checkId(accountId);
-    final key = p.absolute(_path(accountId));
-    // A save in flight would write the file back after the delete.
+    final key = _key(accountId);
+    try {
+      // A move in flight would write the tokens back after the delete.
+      await _move();
+    } on Object {
+      // What could not be moved is deleted below.
+    }
+    // A save in flight would write the tokens back after the delete.
     await _saving[key];
     _unsaved.remove(key);
-    final tokens = File(_path(accountId));
-    if (await tokens.exists()) await tokens.delete();
+    await _safe.delete(accountId);
+    // A plain file that could not be moved would bring the account back.
+    await _plain.delete(accountId);
     try {
       final lock = File(p.join(dir, '$accountId.lock'));
       if (await lock.exists()) await lock.delete();
@@ -171,11 +188,45 @@ class AccountStore {
     }
   }
 
-  Future<void> _save(String key) async {
+  Future<void> _move() {
+    if (!_moves) return Future.value();
+    return _moved ??= _movePlain().onError((Object e, StackTrace s) {
+      _moved = null;
+      Error.throwWithStackTrace(e, s);
+    });
+  }
+
+  Future<void> _movePlain() async {
+    for (final id in await _plain.ids()) {
+      // Under the refresh lock: a refresh between the check and the write
+      // would have its rotated tokens replaced by the dead ones.
+      await _locked(id, () async {
+        final stored = await _safe.ids();
+        // Tokens already in the safe are the same or newer (rotated since).
+        if (!stored.contains(id)) await _safe.write(id, await _plain.read(id));
+        await _plain.delete(id);
+      });
+    }
+  }
+
+  Future<T> _locked<T>(String id, Future<T> Function() body) async {
+    final lock = await File(
+      p.join(dir, '$id.lock'),
+    ).open(mode: FileMode.append);
+    try {
+      await lock.lock(FileLock.blockingExclusive);
+      return await body();
+    } finally {
+      await lock.close();
+    }
+  }
+
+  Future<void> _save(String id) async {
+    final key = _key(id);
     try {
       final (tokens, _) = _unsaved[key]!;
       try {
-        await writeJsonAtomic(key, tokens, private: true);
+        await _safe.write(id, jsonEncode(tokens));
         _unsaved.remove(key);
       } on Object catch (e) {
         _unsaved[key] = (tokens, e);
@@ -185,30 +236,22 @@ class AccountStore {
     }
   }
 
-  Future<String> _refresh(String id, String? rejected) async {
-    final lock = await File(
-      p.join(dir, '$id.lock'),
-    ).open(mode: FileMode.append);
+  Future<String> _refresh(String id, String? rejected) => _locked(id, () async {
+    // Another process may have refreshed while we waited for the lock.
+    final t = await _read(id);
+    if (!_stale(t, rejected)) return t['access_token'] as String;
+    final fresh = await _tokenRequest({
+      'grant_type': 'refresh_token',
+      'refresh_token': t['refresh_token'],
+    });
     try {
-      await lock.lock(FileLock.blockingExclusive);
-      // Another process may have refreshed while we waited for the lock.
-      final t = await _read(id);
-      if (!_stale(t, rejected)) return t['access_token'] as String;
-      final fresh = await _tokenRequest({
-        'grant_type': 'refresh_token',
-        'refresh_token': t['refresh_token'],
-      });
-      try {
-        await writeJsonAtomic(_path(id), fresh, private: true);
-        _unsaved.remove(p.absolute(_path(id)));
-      } on Object catch (e) {
-        _unsaved[p.absolute(_path(id))] = (fresh, e);
-      }
-      return fresh['access_token'] as String;
-    } finally {
-      await lock.close();
+      await _safe.write(id, jsonEncode(fresh));
+      _unsaved.remove(_key(id));
+    } on Object catch (e) {
+      _unsaved[_key(id)] = (fresh, e);
     }
-  }
+    return fresh['access_token'] as String;
+  });
 
   Future<Map<String, dynamic>> _tokenRequest(Map<String, Object?> body) async {
     final auth = base64.encode(utf8.encode('$_clientId:$_clientSecret'));
@@ -237,10 +280,10 @@ class AccountStore {
   }
 
   Future<Map<String, dynamic>> _read(String id) async =>
-      _unsaved[p.absolute(_path(id))]?.$1 ??
-      jsonDecode(await File(_path(id)).readAsString()) as Map<String, dynamic>;
+      _unsaved[_key(id)]?.$1 ??
+      jsonDecode(await _safe.read(id)) as Map<String, dynamic>;
 
-  String _path(String id) => p.join(dir, '$id.json');
+  String _key(String id) => p.absolute(dir, id);
 
   void _checkId(String id) {
     if (!_hex32.hasMatch(id)) throw ArgumentError.value(id, 'accountId');

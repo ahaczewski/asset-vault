@@ -38,7 +38,8 @@ Future<void> main(List<String> argv) async {
 
   bool flag(String name) => args.remove(name);
 
-  final store = AccountStore(p.join(dataDir(), 'accounts'));
+  final accounts = p.join(dataDir(), 'accounts');
+  final store = AccountStore(accounts, safe: osSafe(accounts));
   final fab = FabClient(store);
   final settings = await Settings.load();
   if (settings.loadError case final e?) stderr.writeln('warning: $e');

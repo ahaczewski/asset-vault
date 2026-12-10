@@ -46,8 +46,9 @@ Repeat for each account. When Epic stops accepting a login, the account shows **
 
 ## Your data and tokens
 
-- App data lives in `~/Library/Application Support/AssetVault` (macOS) or `%APPDATA%\AssetVault` (Windows): Epic tokens (`accounts/`), cached libraries, thumbnails, settings, and your favorites, tags and notes.
-- **Tokens are stored as plain JSON files**, not in the macOS Keychain or Windows DPAPI. On macOS they are readable only by your user (mode 600); on Windows they rely on the permissions of your user profile folder. Anyone who can read your files as you can use those tokens. Removing an account in its sidebar menu deletes its tokens.
+- App data lives in `~/Library/Application Support/AssetVault` (macOS) or `%APPDATA%\AssetVault` (Windows): cached libraries, thumbnails, settings, and your favorites, tags and notes.
+- **Epic tokens are kept in the operating system's safe**: the login Keychain on macOS, and on Windows files in `accounts/` encrypted for your Windows user (DPAPI), which other programs running as you can still decrypt. Plain token files left by older versions are moved there on the first start. Removing an account in its sidebar menu deletes its tokens.
+- The macOS app is not signed with a Developer ID, so macOS sees every update as a new app: the first start after an update asks for your login password once per account before it may read the Keychain. Choose Always Allow.
 - Downloads go to the vault, `~/AssetVault` (`%USERPROFILE%\AssetVault` on Windows) by default, changeable in Settings. Uninstalling the app leaves the data and the vault alone.
 
 ## Build from source

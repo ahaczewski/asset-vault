@@ -16,7 +16,8 @@ Add account opens the Epic login page in your browser; after logging in, the pag
 
 ## Data
 
-- App data: `~/Library/Application Support/AssetVault` (macOS), `%APPDATA%\AssetVault` (Windows), or `ASSET_VAULT_DATA` if set. Holds the account tokens (`accounts/`), the cached libraries, thumbnails, `settings.json` and `organization.json` (favorites, tags, notes).
+- App data: `~/Library/Application Support/AssetVault` (macOS), `%APPDATA%\AssetVault` (Windows), or `ASSET_VAULT_DATA` if set. Holds the cached libraries, thumbnails, `settings.json` and `organization.json` (favorites, tags, notes).
+- Account tokens: the login Keychain on macOS (items named `AssetVault:<folder>`), files encrypted for your Windows user in `accounts\` on Windows. They cannot be copied to another computer or user: log in there again. After an update macOS asks once per account to allow reading them, because the app is not signed with a Developer ID.
 - Vault: `~/AssetVault` by default (`%USERPROFILE%\AssetVault` on Windows), changeable in Settings. One folder per build, in the Epic launcher's vault layout. Changing the vault folder does not move existing downloads.
 
 ## CLI
