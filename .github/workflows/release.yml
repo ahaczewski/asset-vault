@@ -48,6 +48,8 @@ jobs:
           pattern: AssetVault-*
           path: dist
           merge-multiple: true
+          # The zips are the release files themselves, not wrappers to unpack.
+          skip-decompress: true
       - name: Checksums
         working-directory: dist
         run: |
