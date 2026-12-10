@@ -1,0 +1,116 @@
+name: build
+
+# Tests and release builds, shared by ci.yml and release.yml.
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Version for artifact names; defaults to the pubspec.yaml version.
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  FLUTTER_VERSION: 3.50.1
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - run: flutter pub get
+      - run: flutter analyze
+      - run: flutter test
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - name: Version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          v="${VERSION:-$(sed -n 's/^version: *\([^+ ]*\).*/\1/p' pubspec.yaml)}"
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+      - run: flutter build macos --release
+      - name: Zip
+        run: ditto -c -k --keepParent build/macos/Build/Products/Release/AssetVault.app "AssetVault-$VERSION-macos.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: AssetVault-${{ env.VERSION }}-macos.zip
+          archive: false
+          if-no-files-found: error
+
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - name: Version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          $v = $env:VERSION
+          if (-not $v) {
+            $v = (Select-String -Path pubspec.yaml -Pattern '^version:\s*([^+\s]+)').Matches[0].Groups[1].Value
+          }
+          "VERSION=$v" >> $env:GITHUB_ENV
+      # The code is developed on macOS; this is where Windows behavior gets tested.
+      - run: flutter test
+      - run: flutter build windows --release
+      - name: Bundle the VC++ runtime
+        # Flutter's Release folder needs msvcp140/vcruntime140 but does not ship them; app-local
+        # copies spare users the separate VC++ redistributable install.
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -property installationPath
+          $crt = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory |
+            Where-Object { Test-Path "$($_.FullName)\vcruntime140_1.dll" } |
+            Sort-Object FullName | Select-Object -Last 1
+          if (-not $crt) { throw "VC++ runtime DLLs not found under $vs" }
+          Write-Host "Copying from $($crt.FullName)"
+          foreach ($dll in 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') {
+            Copy-Item "$($crt.FullName)\$dll" build\windows\x64\runner\Release\
+          }
+      - name: Installer
+        run: |
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$env:VERSION" windows\installer\AssetVault.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Portable zip
+        run: |
+          Copy-Item -Recurse build\windows\x64\runner\Release build\AssetVault
+          Compress-Archive -Path build\AssetVault -DestinationPath "AssetVault-$env:VERSION-windows-x64.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: build/installer/AssetVault-${{ env.VERSION }}-windows-x64-setup.exe
+          archive: false
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: AssetVault-${{ env.VERSION }}-windows-x64.zip
+          archive: false
+          if-no-files-found: error

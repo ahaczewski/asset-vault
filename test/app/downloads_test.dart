@@ -1,0 +1,683 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:asset_vault/app/app_state.dart';
+import 'package:asset_vault/app/asset.dart';
+import 'package:asset_vault/app/downloads.dart';
+import 'package:asset_vault/app/query.dart';
+import 'package:asset_vault/epic/epic.dart';
+import 'package:asset_vault/vault/vault.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:path/path.dart' as p;
+
+import '../epic/helpers.dart';
+import 'fake.dart';
+import 'fake_fab.dart';
+
+void main() {
+  late Directory tmp;
+  late FakeFab fab;
+  late AppState state;
+  late Downloads downloads;
+
+  Future<void> boot({
+    Map<String, List<Map<String, dynamic>>> caches = const {},
+    int parallel = 2,
+    MockHandler? tokens,
+  }) async {
+    writeAccount(tmp.path, accountA, 'Alice');
+    writeAccount(tmp.path, accountB, 'Bob');
+    for (final e in caches.entries) {
+      writeCache(tmp.path, e.key, e.value);
+    }
+    state = fakeAppState(
+      tmp.path,
+      fabBase: fab.base,
+      parallel: parallel,
+      handler: tokens,
+    );
+    downloads = state.downloads;
+    await state.start(sync: false);
+  }
+
+  Asset asset(String id) =>
+      state.library.assets.firstWhere((a) => a.item.assetId == id);
+
+  DownloadJob start(String id, {String account = ''}) {
+    final a = asset(id);
+    return downloads.download(
+      a,
+      account.isEmpty ? a.owners.first : account,
+      a.item.projectVersions.single,
+      'Windows',
+    );
+  }
+
+  setUp(() async {
+    tmp = Directory.systemTemp.createTempSync('assetvault_dl');
+    fab = await FakeFab.start();
+    fab.builds['Art1'] = (pack, '1.0');
+    fab.builds['Art2'] = (plugin, '1.0');
+    fab.builds['Art3'] = (pack, '1.0');
+  });
+  tearDown(() async {
+    await fab.close();
+    tmp.deleteSync(recursive: true);
+  });
+
+  test('zero: empty vault, no jobs, no flags', () async {
+    await boot();
+    expect(downloads.loaded, isTrue);
+    expect(downloads.root, p.join(tmp.path, 'vault'));
+    expect(downloads.entries, isEmpty);
+    expect(downloads.orphans, isEmpty);
+    expect(downloads.jobs, isEmpty);
+    expect(downloads.flagsOf('x/y'), 0);
+    state.browse.update((q) => q.text = 'x');
+    state.density.value = state.density.value;
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect(
+      File(p.join(tmp.path, 'settings.json')).existsSync(),
+      isFalse,
+      reason: 'a plain start writes no settings',
+    );
+  });
+
+  test('one download runs in an isolate with the main isolate token, '
+      'reports progress and marks the asset in vault', () async {
+    await boot(
+      caches: {
+        accountA: [item('1')],
+      },
+    );
+    final job = start('1');
+    expect(downloads.flagsOf(asset('1').key), AssetFlag.downloading);
+    var notes = 0;
+    job.addListener(() => notes++);
+    final e = await job.result;
+    expect(job.state, JobState.done);
+    expect(notes, greaterThan(0));
+    expect(e.complete, isTrue);
+    expect(e.accountId, accountA);
+    expect(e.kind, ContentKind.assetPack);
+    expect(e.buildVersion, '1.0');
+    expect(fab.auth, ['bearer fake']);
+    expect(
+      File(p.join(e.dataDir, 'Content', 'Pack', 'F9.uasset')).lengthSync(),
+      500,
+    );
+    expect(downloads.entries.keys, ['Art1']);
+    expect(downloads.flagsOf(asset('1').key), AssetFlag.inVault);
+  });
+
+  test('many: queue runs at most `parallel` at once; the same artifact '
+      'twice is one job', () async {
+    await boot(
+      caches: {
+        accountA: [item('1'), item('2', method: 'CODE_PLUGIN'), item('3')],
+      },
+    );
+    fab.chunkDelay = const Duration(milliseconds: 20);
+    var maxRunning = 0;
+    downloads.addListener(() {
+      final n = downloads.jobs.where((j) => j.state == JobState.running);
+      if (n.length > maxRunning) maxRunning = n.length;
+    });
+    final jobs = [start('1'), start('2'), start('3')];
+    expect(start('1'), same(jobs[0]));
+    expect(jobs.map((j) => j.state), [
+      JobState.running,
+      JobState.running,
+      JobState.queued,
+    ]);
+    await Future.wait(jobs.map((j) => j.result));
+    expect(maxRunning, 2);
+    expect(downloads.entries.keys, ['Art1', 'Art2', 'Art3']);
+    expect(downloads.entries['Art2']!.kind, ContentKind.plugin);
+  });
+
+  test('an asset owned by two accounts downloads with the chosen one; '
+      'a non-owner is refused', () async {
+    await boot(
+      caches: {
+        accountA: [item('1')],
+        accountB: [item('1')],
+      },
+    );
+    expect(asset('1').owners, [accountA, accountB]);
+    final e = await start('1', account: accountB).result;
+    expect(e.accountId, accountB);
+    expect(() => start('1', account: 'c' * 32), throwsA(isA<ArgumentError>()));
+  });
+
+  test('legacy builds download through the launcher, also when attached '
+      'to a Fab asset; refused ones fail clearly at once', () async {
+    writeAccount(tmp.path, accountA, 'Alice');
+    Map<String, Object?> launcher(String c, String app) => {
+      'appName': app,
+      'catalogItemId': c,
+      'namespace': 'ue',
+      'buildVersion': '4.27-old',
+    };
+    File(p.join(tmp.path, 'library', '$accountA.legacy.json'))
+      ..createSync(recursive: true)
+      ..writeAsStringSync(
+        jsonEncode({
+          'assets': [
+            launcher('old', 'OldPack'),
+            launcher('gone', 'Gone'),
+            launcher('p', 'Art2'),
+            launcher('p', 'Plug_4.27'),
+          ],
+          'catalog': {},
+        }),
+      );
+    fab.builds['OldPack'] = (pack, '4.27-old');
+    fab.builds['Plug_4.27'] = (plugin, '4.27-old');
+    fab.forbidden.add('Gone');
+    await boot(
+      caches: {
+        accountA: [item('2', method: 'CODE_PLUGIN')],
+      },
+    );
+    final old = asset('old');
+    expect(old.item.isLegacy, isTrue);
+    final e = await downloads
+        .download(old, accountA, old.item.projectVersions.single, 'Windows')
+        .result;
+    expect(e.kind, ContentKind.assetPack);
+    expect(e.assetNamespace, 'ue');
+    expect(e.assetId, 'old');
+    expect(e.buildVersion, '4.27-old');
+    expect(downloads.flagsOf(old.key), AssetFlag.inVault);
+
+    final plug = asset('2');
+    final legacyVersion = plug.item.projectVersions.last;
+    expect(legacyVersion.artifactId, 'Plug_4.27');
+    final pe = await downloads
+        .download(plug, accountA, legacyVersion, 'Windows')
+        .result;
+    expect(pe.kind, ContentKind.plugin);
+    expect(pe.assetId, '2');
+
+    final gone = asset('gone');
+    final job = downloads.download(
+      gone,
+      accountA,
+      gone.item.projectVersions.single,
+      'Windows',
+    );
+    await expectLater(job.result, throwsA(isA<DownloadFailed>()));
+    expect(job.error, 'Epic no longer offers this download.');
+    expect(fab.manifestRequests, hasLength(3));
+    expect(fab.manifestRequests, everyElement(startsWith('/launcher/')));
+  });
+
+  test('a throttled manifest request fails in plain language; retry '
+      'succeeds', () async {
+    await boot(
+      caches: {
+        accountA: [item('1')],
+      },
+    );
+    fab.throttle = 1;
+    final job = start('1');
+    await expectLater(job.result, throwsA(isA<DownloadFailed>()));
+    expect(job.state, JobState.failed);
+    expect(job.error, 'Fab is rate limiting, try again in a minute.');
+    final again = downloads.retry(job);
+    expect((await again.result).complete, isTrue);
+    expect(downloads.jobs, [job, again]);
+    downloads.clearFinished();
+    expect(downloads.jobs, isEmpty);
+  });
+
+  test('cancel a queued job at once and a running one midway; downloading '
+      'again resumes with the verified files', () async {
+    await boot(
+      caches: {
+        accountA: [item('1'), item('3')],
+      },
+      parallel: 1,
+    );
+    fab.chunkDelay = const Duration(milliseconds: 60);
+    final running = start('1');
+    final queued = start('3');
+    downloads.cancel(queued);
+    expect(queued.state, JobState.cancelled);
+    await expectLater(queued.result, throwsA(isA<DownloadCancelled>()));
+
+    final halfway = Completer<void>();
+    running.addListener(() {
+      if (running.bytesDone >= 1500 && !halfway.isCompleted) {
+        halfway.complete();
+      }
+    });
+    await halfway.future;
+    downloads.cancel(running);
+    expect(running.cancelRequested, isTrue);
+    await expectLater(running.result, throwsA(isA<DownloadCancelled>()));
+    expect(running.state, JobState.cancelled);
+    final partial = downloads.entries['Art1']!;
+    expect(partial.complete, isFalse);
+    expect(downloads.flagsOf(asset('1').key), 0);
+    final kept = Directory(partial.dataDir)
+        .listSync(recursive: true)
+        .whereType<File>()
+        .where((f) => f.path.endsWith('.uasset'))
+        .length;
+    expect(kept, greaterThan(0));
+
+    fab
+      ..chunkDelay = Duration.zero
+      ..chunkRequests = 0;
+    final resumed = downloads.retry(running);
+    expect((await resumed.result).complete, isTrue);
+    expect(fab.chunkRequests, lessThan(pack.chunkFiles().length));
+  });
+
+  test('update: a different library build flags the asset; ensure() uses '
+      'the complete entry as it is, never replacing it silently', () async {
+    await boot(
+      caches: {
+        accountA: [item('1', build: '2.0')],
+      },
+    );
+    final a = asset('1');
+    final v = a.item.projectVersions.single;
+    fab.builds['Art1'] = (pack, '1.0');
+    await start('1').result;
+    expect(downloads.flagsOf(a.key), AssetFlag.inVault | AssetFlag.update);
+    expect(
+      Downloads.isCurrent(downloads.entries['Art1']!, a.item, 'Windows'),
+      isFalse,
+    );
+    fab.builds['Art1'] = (pack, '2.0');
+    fab.auth.clear();
+    expect(
+      (await downloads.ensure(a, accountA, v, 'Windows')).buildVersion,
+      '1.0',
+    );
+    expect(
+      (await downloads.ensure(a, accountA, v, 'Mac')).platform,
+      'Windows',
+      reason: 'another platform is not swapped in either',
+    );
+    expect(fab.auth, isEmpty, reason: 'no request for a complete entry');
+    final updated = await downloads.download(a, accountA, v, 'Windows').result;
+    expect(updated.buildVersion, '2.0');
+    expect(downloads.flagsOf(a.key), AssetFlag.inVault);
+  });
+
+  test(
+    'ensure() downloads a missing entry and waits for a running job',
+    () async {
+      await boot(
+        caches: {
+          accountA: [item('1')],
+        },
+      );
+      final a = asset('1');
+      final v = a.item.projectVersions.single;
+      final job = start('1');
+      final e = await downloads.ensure(a, accountA, v, 'Windows');
+      expect(job.state, JobState.done);
+      expect(e.complete, isTrue);
+    },
+  );
+
+  test('entries no library asset lists are orphans; delete removes entries '
+      'but refuses folders that are not vault entries', () async {
+    final vault = p.join(tmp.path, 'vault');
+    Directory(p.join(vault, 'EglThing', 'data')).createSync(recursive: true);
+    File(
+      p.join(vault, 'EglThing', 'vault.json'),
+    ).writeAsStringSync(jsonEncode({'title': 'From EGL', 'size': 7}));
+    Directory(p.join(vault, 'MyStuff', 'Data')).createSync(recursive: true);
+    await boot(
+      caches: {
+        accountA: [item('1')],
+      },
+    );
+    expect(downloads.orphans.map((e) => e.artifactId), ['EglThing', 'MyStuff']);
+    expect(downloads.orphans.first.title, 'From EGL');
+    await downloads.delete('EglThing');
+    expect(Directory(p.join(vault, 'EglThing')).existsSync(), isFalse);
+    await expectLater(downloads.delete('MyStuff'), throwsA(isA<Error>()));
+    expect(Directory(p.join(vault, 'MyStuff', 'Data')).existsSync(), isTrue);
+    expect(downloads.entries.keys, ['MyStuff']);
+  });
+
+  test('delete and vault moves are refused while busy; moving the vault '
+      'saves the setting and lists the new folder', () async {
+    await boot(
+      caches: {
+        accountA: [item('1')],
+      },
+    );
+    fab.chunkDelay = const Duration(milliseconds: 50);
+    final job = start('1');
+    await expectLater(downloads.delete('Art1'), throwsA(isA<StateError>()));
+    final other = p.join(tmp.path, 'other');
+    await expectLater(downloads.setRoot(other), throwsA(isA<StateError>()));
+    await job.result;
+    await downloads.setRoot(other);
+    expect(downloads.entries, isEmpty);
+    expect(downloads.flagsOf(asset('1').key), 0);
+    final saved = jsonDecode(
+      File(p.join(tmp.path, 'settings.json')).readAsStringSync(),
+    );
+    expect(saved['vaultPath'], other);
+    expect(
+      Directory(p.join(tmp.path, 'vault', 'Art1')).existsSync(),
+      isTrue,
+      reason: 'files are not moved',
+    );
+  });
+
+  test('two parallel jobs on an expiring token cause one refresh, done on '
+      'the main isolate', () async {
+    var refreshes = 0;
+    await boot(
+      caches: {
+        accountA: [item('1'), item('3')],
+      },
+      tokens: (r) async {
+        if (r.url.path.endsWith('/oauth/token')) {
+          refreshes++;
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          return http.Response(
+            jsonEncode({
+              'access_token': 'fresh',
+              'refresh_token': 'r2',
+              'expires_at': '2099-01-01T00:00:00Z',
+              'account_id': accountA,
+            }),
+            200,
+          );
+        }
+        return http.Response('no', 404);
+      },
+    );
+    File(p.join(tmp.path, 'accounts', '$accountA.json')).writeAsStringSync(
+      jsonEncode({
+        'access_token': 'old',
+        'refresh_token': 'r1',
+        'expires_at': '2000-01-01T00:00:00Z',
+      }),
+    );
+    await Future.wait([start('1').result, start('3').result]);
+    expect(refreshes, 1);
+    expect(fab.auth, ['bearer fresh', 'bearer fresh']);
+    final stored = jsonDecode(
+      File(p.join(tmp.path, 'accounts', '$accountA.json')).readAsStringSync(),
+    );
+    expect(stored['refresh_token'], 'r2');
+  });
+
+  test('an unreadable vault folder is reported; jobs still finish and the '
+      'queue goes on', () async {
+    await boot(
+      caches: {
+        accountA: [item('1'), item('3')],
+      },
+      parallel: 1,
+    );
+    final root = Directory(downloads.root)..createSync(recursive: true);
+    // Writable but not listable.
+    Process.runSync('chmod', ['300', root.path]);
+    addTearDown(() => Process.runSync('chmod', ['755', root.path]));
+    final jobs = [start('1'), start('3')];
+    final done = await Future.wait(jobs.map((j) => j.result));
+    expect(done.map((e) => e.artifactId), ['Art1', 'Art3']);
+    expect(downloads.error, contains('Cannot read the vault folder'));
+    expect(downloads.loaded, isTrue);
+    expect(downloads.busy, isFalse);
+  });
+
+  test('a missing chosen vault folder (unplugged drive) is an error, never '
+      're-created; the default one is created by the first download', () async {
+    final gone = p.join(tmp.path, 'Drive', 'AssetVault');
+    File(
+      p.join(tmp.path, 'settings.json'),
+    ).writeAsStringSync(jsonEncode({'vaultPath': gone}));
+    await boot(
+      caches: {
+        accountA: [item('1')],
+      },
+    );
+    expect(downloads.root, gone);
+    expect(downloads.error, contains('missing'));
+    final job = start('1');
+    await expectLater(job.result, throwsA(isA<DownloadFailed>()));
+    expect(job.error, contains('missing'));
+    expect(Directory(p.join(tmp.path, 'Drive')).existsSync(), isFalse);
+
+    Directory(gone).createSync(recursive: true);
+    await downloads.refresh();
+    expect(downloads.error, isNull);
+    await downloads.retry(job).result;
+
+    final fresh = p.join(tmp.path, 'Fresh');
+    await downloads.setRoot(fresh);
+    expect(downloads.error, contains('missing'), reason: 'chosen, not default');
+  });
+
+  test('removing an account refuses new downloads of it at once and deletes '
+      'its tokens after its jobs stopped', () async {
+    await boot(
+      caches: {
+        accountA: [item('1'), item('3')],
+      },
+    );
+    fab.chunkDelay = const Duration(milliseconds: 100);
+    final running = start('1');
+    final removing = state.removeAccount(accountA);
+    expect(() => start('3', account: accountA), throwsStateError);
+    await removing;
+    expect(running.state, JobState.cancelled);
+    expect(
+      File(p.join(tmp.path, 'accounts', '$accountA.json')).existsSync(),
+      isFalse,
+    );
+  });
+
+  test('removing an account stops only its downloads; quitting stops all '
+      'and waits for installs', () async {
+    await boot(
+      caches: {
+        accountA: [item('1')],
+        accountB: [item('3')],
+      },
+    );
+    fab.chunkDelay = const Duration(milliseconds: 100);
+    final a = start('1'), b = start('3');
+    await downloads.cancelAccount(accountA);
+    expect(a.state, JobState.cancelled);
+    expect(b.active, isTrue);
+    await downloads.shutdown();
+    expect(b.state, JobState.cancelled);
+    expect(downloads.busy, isFalse);
+
+    fab.chunkDelay = Duration.zero;
+    await downloads.retry(a).result;
+    final installing = Completer<void>();
+    final install = downloads.withEntry('Art1', (_) => installing.future);
+    var stopped = false;
+    final quit = downloads.shutdown().then((_) => stopped = true);
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    expect(stopped, isFalse, reason: 'waits for the install');
+    expect(
+      (await downloads.ensure(
+        asset('1'),
+        accountA,
+        asset('1').item.projectVersions.single,
+        'Windows',
+      )).artifactId,
+      'Art1',
+      reason: 'a second install of a current entry may run alongside',
+    );
+    await downloads.shutdown(limit: const Duration(milliseconds: 300));
+    expect(stopped, isFalse, reason: 'a bounded quit gives up on the install');
+    installing.complete();
+    await install;
+    await quit;
+    expect(stopped, isTrue);
+  });
+
+  group('projects', () {
+    late String uproject;
+
+    setUp(() {
+      final dir = Directory(p.join(tmp.path, 'Game'))..createSync();
+      uproject = p.join(dir.path, 'Game.uproject');
+      File(uproject).writeAsStringSync('{"EngineAssociation": "5.3"}');
+    });
+
+    test('zero projects; add, select, install a plugin, see it installed '
+        'and updatable; a foreign folder needs consent', () async {
+      await boot(
+        caches: {
+          accountA: [item('1'), item('2', method: 'CODE_PLUGIN', build: '2.0')],
+        },
+      );
+      final projects = state.projects;
+      expect(projects.known, isEmpty);
+      expect(projects.current, isNull);
+      await expectLater(
+        projects.add(p.join(tmp.path, 'missing.uproject')),
+        throwsA(isA<FileSystemException>()),
+      );
+      await projects.add(uproject);
+      await projects.select(uproject);
+      expect(projects.current!.engineVersion, 'UE_5.3');
+
+      await start('2').result;
+      final foreign = Directory(p.join(tmp.path, 'Game', 'Plugins', 'Plug'))
+        ..createSync(recursive: true);
+      File(p.join(foreign.path, 'mine.txt')).writeAsStringSync('keep?');
+      await expectLater(
+        projects.installPlugin('Art2', uproject),
+        throwsA(isA<ForeignPluginException>()),
+      );
+      expect(File(p.join(foreign.path, 'mine.txt')).existsSync(), isTrue);
+      final dirs = await projects.installPlugin(
+        'Art2',
+        uproject,
+        replaceForeign: true,
+      );
+      expect(dirs, [foreign.path]);
+      expect(File(p.join(foreign.path, 'Plug.uplugin')).existsSync(), isTrue);
+      final key = asset('2').key;
+      expect(
+        state.flagsOf(key),
+        AssetFlag.inVault | AssetFlag.update | AssetFlag.installed,
+        reason: 'library build 2.0, installed 1.0',
+      );
+      expect(projects.installed[key]!.platform, 'Windows');
+
+      state.browse.update((q) => q.flags = AssetFlag.installed);
+      expect(state.browse.results.map((a) => a.item.assetId), ['2']);
+
+      final saved = jsonDecode(
+        File(p.join(tmp.path, 'settings.json')).readAsStringSync(),
+      );
+      expect(saved['currentProject'], uproject);
+      expect(saved['projects'], [uproject]);
+    });
+
+    test('asset pack plan counts new, changed and identical files; '
+        'overwrites need consent', () async {
+      await boot(
+        caches: {
+          accountA: [item('1')],
+        },
+      );
+      await start('1').result;
+      final content = p.join(tmp.path, 'Game', 'Content', 'Pack');
+      Directory(content).createSync(recursive: true);
+      File(p.join(content, 'F0.uasset')).writeAsBytesSync(randomBytes(500, 0));
+      File(p.join(content, 'F1.uasset')).writeAsStringSync('edited');
+      final plan = await state.projects.planPack('Art1', uproject);
+      expect(plan.add, hasLength(8));
+      expect(plan.overwrite, ['Content/Pack/F1.uasset']);
+      expect(plan.unchanged, ['Content/Pack/F0.uasset']);
+      await expectLater(
+        state.projects.installPack('Art1', uproject),
+        throwsA(isA<InstallException>()),
+      );
+      expect(File(p.join(content, 'F1.uasset')).readAsStringSync(), 'edited');
+      await state.projects.installPack('Art1', uproject, overwrite: true);
+      expect(File(p.join(content, 'F1.uasset')).lengthSync(), 500);
+      expect(File(p.join(content, 'F9.uasset')).lengthSync(), 500);
+    });
+
+    test('two installs into one project: the second is refused while the '
+        'first runs; other projects are not blocked', () async {
+      await boot(
+        caches: {
+          accountA: [item('1'), item('2', method: 'CODE_PLUGIN')],
+        },
+      );
+      await Future.wait([start('1').result, start('2').result]);
+      final other = p.join(tmp.path, 'Other', 'Other.uproject');
+      File(other)
+        ..createSync(recursive: true)
+        ..writeAsStringSync('{}');
+      final projects = state.projects;
+      var notes = 0;
+      projects.addListener(() => notes++);
+      final first = projects.installPlugin('Art2', uproject);
+      expect(projects.isInstalling(uproject), isTrue);
+      expect(
+        projects.isInstalling(p.join(tmp.path, 'Game', 'Other.uproject')),
+        isTrue,
+        reason: 'keyed by project folder',
+      );
+      expect(projects.isInstalling(other), isFalse);
+      await expectLater(
+        projects.installPlugin('Art2', uproject),
+        throwsStateError,
+      );
+      await expectLater(
+        projects.installPack('Art1', uproject),
+        throwsStateError,
+      );
+      await projects.installPlugin('Art2', other);
+      await first;
+      expect(projects.isInstalling(uproject), isFalse);
+      expect(notes, greaterThan(0));
+      expect(
+        await projects.exclusive(
+          uproject,
+          () => projects.installPlugin('Art2', uproject),
+        ),
+        hasLength(1),
+        reason: 'a flow holding the lock installs inside it',
+      );
+    });
+
+    test('settings persist sort, card size, current project; a vanished '
+        'project is reported, not fatal', () async {
+      await boot();
+      await state.projects.add(uproject);
+      await state.projects.select(uproject);
+      state.browse.update((q) => q.sort = SortBy.newest);
+      state.density.value = Density.large;
+      await state.settings!.save();
+      File(uproject).deleteSync();
+
+      final again = fakeAppState(tmp.path);
+      await again.start(sync: false);
+      expect(again.browse.query.sort, SortBy.newest);
+      expect(again.density.value, Density.large);
+      expect(again.projects.current, isNull);
+      expect(again.projects.error, contains('Game.uproject'));
+      expect(again.projects.known, [uproject]);
+    });
+  });
+}
+
+typedef MockHandler = Future<http.Response> Function(http.Request);

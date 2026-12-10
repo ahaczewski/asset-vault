@@ -1,0 +1,248 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:http/http.dart' as http;
+import 'package:path/path.dart' as p;
+
+import 'common.dart';
+
+const _clientId = '34a02cf8f4414e29b15921876da36f9a';
+const _clientSecret = 'daafbccc737745039dffe53d94fc76cf';
+const _refreshMargin = Duration(minutes: 10);
+
+final _hex32 = RegExp(r'^[0-9a-fA-F]{32}$');
+
+/// Epic token endpoint used by [AccountStore] unless overridden.
+final epicTokenUri = Uri.parse(
+  'https://account-public-service-prod03.ol.epicgames.com/account/api/oauth/token',
+);
+
+/// URL to open in a browser to get an authorization code. After login the
+/// page shows JSON with `authorizationCode`; pass that (or the whole page) to
+/// [AccountStore.addAccount].
+///
+/// With [logoutFirst], the browser's current Epic session is ended first, so
+/// the user can log in as a different account.
+String loginUrl({bool logoutFirst = false}) {
+  final redirect =
+      'https://www.epicgames.com/id/api/redirect?clientId=$_clientId&responseType=code';
+  final login =
+      'https://www.epicgames.com/id/login?redirectUrl=${Uri.encodeComponent(redirect)}';
+  if (!logoutFirst) return login;
+  return 'https://www.epicgames.com/id/logout?productName=epic-games&redirectUrl=${Uri.encodeComponent(login)}';
+}
+
+/// Extracts the authorization code from user input: the bare code (quotes
+/// and whitespace tolerated) or the whole JSON page with `authorizationCode`.
+/// Throws [FormatException] when no 32-hex code is found.
+String parseAuthorizationCode(String input) {
+  final s = input.trim();
+  if (s.startsWith('{')) {
+    final j = jsonDecode(s);
+    final code = j is Map ? j['authorizationCode'] : null;
+    if (code is String && _hex32.hasMatch(code)) return code;
+    throw const FormatException('no authorizationCode in the pasted JSON');
+  }
+  final code = s.replaceAll('"', '').replaceAll("'", '').trim();
+  if (_hex32.hasMatch(code)) return code;
+  throw const FormatException('authorization code must be 32 hex characters');
+}
+
+/// A logged-in Epic account.
+class Account {
+  Account(this.id, this.displayName);
+
+  /// Epic account id (32 hex), also the token file name.
+  final String id;
+  final String? displayName;
+
+  @override
+  String toString() => '$id ($displayName)';
+}
+
+/// Token store for several Epic accounts, one file per account at
+/// `<dir>/<accountId>.json` holding Epic's raw token response (mode 600).
+///
+/// Epic rotates refresh tokens, so every refresh is persisted before the new
+/// access token is handed out (when the write fails, the tokens are kept in
+/// memory, see [saveError]), and refreshes of one account are serialized
+/// (in-process and across processes via a lock file).
+class AccountStore {
+  /// [dir] is usually `<dataDir()>/accounts`. [client] and [tokenUri] are
+  /// overridable for tests.
+  AccountStore(this.dir, {http.Client? client, Uri? tokenUri})
+    : _client = client ?? http.Client(),
+      _tokenUri = tokenUri ?? epicTokenUri;
+
+  final String dir;
+  final http.Client _client;
+  final Uri _tokenUri;
+  static final _refreshing = <String, Future<String>>{};
+
+  // Rotated tokens whose file write failed, and why, by token file path.
+  // The file holds a refresh token Epic no longer accepts until they are
+  // saved, so they are used from memory and saving is retried on each use.
+  static final _unsaved = <String, (Map<String, dynamic>, Object)>{};
+  static final _saving = <String, Future<void>>{};
+
+  /// All stored accounts, sorted by id. Empty when none are stored. An
+  /// unreadable token file still lists its account, without a display name.
+  Future<List<Account>> accounts() async {
+    final d = Directory(dir);
+    if (!await d.exists()) return [];
+    final out = <Account>[];
+    await for (final f in d.list()) {
+      final id = p.basenameWithoutExtension(f.path);
+      if (f is! File || !f.path.endsWith('.json') || !_hex32.hasMatch(id)) {
+        continue;
+      }
+      String? name;
+      try {
+        name = (await _read(id))['displayName'] as String?;
+      } on Object {
+        // A damaged file still lists the account; using it fails loudly.
+      }
+      out.add(Account(id, name));
+    }
+    out.sort((a, b) => a.id.compareTo(b.id));
+    return out;
+  }
+
+  /// Exchanges an authorization code (bare or the pasted JSON page, see
+  /// [parseAuthorizationCode]) for tokens and stores them. Adding an account
+  /// that is already stored replaces its tokens. Throws [EpicApiException]
+  /// when Epic rejects the code.
+  Future<Account> addAccount(String codeOrJson) async {
+    final code = parseAuthorizationCode(codeOrJson);
+    final t = await _tokenRequest({
+      'grant_type': 'authorization_code',
+      'code': code,
+    });
+    final id = t['account_id'];
+    if (id is! String || !_hex32.hasMatch(id)) {
+      throw const FormatException('token response has no valid account_id');
+    }
+    await writeJsonAtomic(_path(id), t, private: true);
+    _unsaved.remove(p.absolute(_path(id)));
+    return Account(id, t['displayName'] as String?);
+  }
+
+  /// A valid access token for [accountId], refreshed first when it expires
+  /// within 10 minutes, or when it equals [rejected] (a token the server just
+  /// answered 401 to). Throws [EpicApiException] when the refresh is rejected
+  /// (the user must log in again; the token file is kept), and
+  /// [FileSystemException] when the account is not stored.
+  Future<String> accessToken(String accountId, {String? rejected}) async {
+    _checkId(accountId);
+    // Keyed by path and static: file locks do not exclude other stores in
+    // the same process.
+    final key = p.absolute(_path(accountId));
+    if (_unsaved.containsKey(key)) await (_saving[key] ??= _save(key));
+    final t = await _read(accountId);
+    if (!_stale(t, rejected)) return t['access_token'] as String;
+    return _refreshing[key] ??= _refresh(accountId, rejected).whenComplete(() {
+      // Returning the removed future here would make it wait on itself.
+      _refreshing.remove(key);
+    });
+  }
+
+  /// Why the tokens of [accountId] last refreshed in this process could not
+  /// be written to its token file; null when they were. Until written they
+  /// live in memory only, and quitting loses the login.
+  Object? saveError(String accountId) =>
+      _unsaved[p.absolute(_path(accountId))]?.$2;
+
+  /// Forgets [accountId]: deletes its token file and lock file. A lock file
+  /// another process holds open (Windows) is left behind.
+  Future<void> remove(String accountId) async {
+    _checkId(accountId);
+    final key = p.absolute(_path(accountId));
+    // A save in flight would write the file back after the delete.
+    await _saving[key];
+    _unsaved.remove(key);
+    final tokens = File(_path(accountId));
+    if (await tokens.exists()) await tokens.delete();
+    try {
+      final lock = File(p.join(dir, '$accountId.lock'));
+      if (await lock.exists()) await lock.delete();
+    } on FileSystemException {
+      // Harmless: holds no secrets and is reused if the account comes back.
+    }
+  }
+
+  Future<void> _save(String key) async {
+    try {
+      final (tokens, _) = _unsaved[key]!;
+      try {
+        await writeJsonAtomic(key, tokens, private: true);
+        _unsaved.remove(key);
+      } on Object catch (e) {
+        _unsaved[key] = (tokens, e);
+      }
+    } finally {
+      _saving.remove(key);
+    }
+  }
+
+  Future<String> _refresh(String id, String? rejected) async {
+    final lock = await File(
+      p.join(dir, '$id.lock'),
+    ).open(mode: FileMode.append);
+    try {
+      await lock.lock(FileLock.blockingExclusive);
+      // Another process may have refreshed while we waited for the lock.
+      final t = await _read(id);
+      if (!_stale(t, rejected)) return t['access_token'] as String;
+      final fresh = await _tokenRequest({
+        'grant_type': 'refresh_token',
+        'refresh_token': t['refresh_token'],
+      });
+      try {
+        await writeJsonAtomic(_path(id), fresh, private: true);
+        _unsaved.remove(p.absolute(_path(id)));
+      } on Object catch (e) {
+        _unsaved[p.absolute(_path(id))] = (fresh, e);
+      }
+      return fresh['access_token'] as String;
+    } finally {
+      await lock.close();
+    }
+  }
+
+  Future<Map<String, dynamic>> _tokenRequest(Map<String, Object?> body) async {
+    final auth = base64.encode(utf8.encode('$_clientId:$_clientSecret'));
+    final r = await _client.post(
+      _tokenUri,
+      headers: {
+        'Authorization': 'basic $auth',
+        'User-Agent': launcherUserAgent,
+      },
+      body: {...body, 'token_type': 'eg1'},
+    );
+    if (r.statusCode != 200) throw EpicApiException.fromResponse(r);
+    final j = jsonDecode(r.body);
+    if (j is! Map<String, dynamic> || j['access_token'] is! String) {
+      throw const FormatException('token response has no access_token');
+    }
+    return j;
+  }
+
+  bool _stale(Map<String, dynamic> t, String? rejected) {
+    final at = DateTime.tryParse(t['expires_at'] as String? ?? '');
+    return at == null ||
+        at.difference(DateTime.now()) < _refreshMargin ||
+        t['access_token'] is! String ||
+        t['access_token'] == rejected;
+  }
+
+  Future<Map<String, dynamic>> _read(String id) async =>
+      _unsaved[p.absolute(_path(id))]?.$1 ??
+      jsonDecode(await File(_path(id)).readAsString()) as Map<String, dynamic>;
+
+  String _path(String id) => p.join(dir, '$id.json');
+
+  void _checkId(String id) {
+    if (!_hex32.hasMatch(id)) throw ArgumentError.value(id, 'accountId');
+  }
+}
