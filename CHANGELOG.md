@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.0
+
+- Source builds are recognized: a project using one gets the build for its engine version without being asked, and engines registered in the Windows registry are offered when installing a plugin into an engine.
+- New filter that hides what is already downloaded.
+
 ## 1.0.0
 
 First public release.

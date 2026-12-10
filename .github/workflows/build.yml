@@ -50,7 +50,8 @@ jobs:
           echo "VERSION=$v" >> "$GITHUB_ENV"
       # The only place the Keychain code runs: the other tests run on Linux and Windows.
       - run: flutter test test/epic/safe_test.dart
-      - run: flutter build macos --release
+      # The build number counts the runs, so nobody has to bump it by hand.
+      - run: flutter build macos --release --build-number "$GITHUB_RUN_NUMBER"
       - name: Zip
         run: ditto -c -k --keepParent build/macos/Build/Products/Release/AssetVault.app "AssetVault-$VERSION-macos.zip"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -84,7 +85,7 @@ jobs:
           "VERSION=$v" >> $env:GITHUB_ENV
       # The code is developed on macOS; this is where Windows behavior gets tested.
       - run: flutter test
-      - run: flutter build windows --release
+      - run: flutter build windows --release --build-number $env:GITHUB_RUN_NUMBER
       - name: Bundle the VC++ runtime
         # Flutter's Release folder needs msvcp140/vcruntime140 but does not ship them; app-local
         # copies spare users the separate VC++ redistributable install.

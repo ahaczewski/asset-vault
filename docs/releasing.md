@@ -1,7 +1,7 @@
 # Releasing
 
-1. Set `version:` in `pubspec.yaml` (e.g. `1.2.0+3`), add the version's section to `CHANGELOG.md`, commit, push to `main` and wait for CI to pass.
-2. Tag and push: `git tag v1.2.0 && git push origin v1.2.0`. The tag must equal the pubspec version without the `+build` part, or the release workflow fails.
+1. Set `version:` in `pubspec.yaml` (e.g. `1.2.0`, without a `+build` part: CI passes its run number as the build number), add the version's section to `CHANGELOG.md`, commit, push to `main` and wait for CI to pass.
+2. Tag and push: `git tag v1.2.0 && git push origin v1.2.0`. The tag must equal the pubspec version, or the release workflow fails.
 3. `.github/workflows/release.yml` runs the tests and builds from `build.yml`, then creates the GitHub Release with:
    - `AssetVault-<version>-macos.zip` (`AssetVault.app`, unsigned)
    - `AssetVault-<version>-windows-x64-setup.exe` (installer)
