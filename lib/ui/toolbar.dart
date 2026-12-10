@@ -5,6 +5,7 @@ import 'package:path/path.dart' as p;
 import '../app/app_state.dart';
 import '../app/downloads.dart';
 import '../app/query.dart';
+import 'download_all_dialog.dart';
 import 'downloads_dialog.dart';
 import 'install_flow.dart';
 import 'settings_dialog.dart';
@@ -85,7 +86,8 @@ class _ToolbarState extends State<Toolbar> {
                   textAlign: TextAlign.end,
                 ),
               ),
-              const SizedBox(width: 16),
+              const _DownloadAllButton(),
+              const SizedBox(width: 8),
               DropdownButton<SortBy>(
                 padding: const EdgeInsets.symmetric(horizontal: 8),
                 borderRadius: BorderRadius.circular(8),
@@ -211,5 +213,39 @@ class _DownloadsButton extends StatelessWidget {
         );
       },
     );
+  }
+}
+
+/// Queues every shown asset that is missing from the vault, incomplete or
+/// outdated there, after a confirmation.
+class _DownloadAllButton extends StatelessWidget {
+  const _DownloadAllButton();
+
+  @override
+  Widget build(BuildContext context) {
+    final state = AppScope.of(context);
+    return ListenableBuilder(
+      listenable: Listenable.merge([state.browse, state.downloads]),
+      builder: (context, _) => IconButton(
+        tooltip: 'Download all shown',
+        icon: const Icon(Icons.cloud_download_outlined),
+        onPressed:
+            state.browse.results.any(
+              (a) => state.downloads.planFor(a).isNotEmpty,
+            )
+            ? () => _downloadAll(context)
+            : null,
+      ),
+    );
+  }
+
+  static Future<void> _downloadAll(BuildContext context) async {
+    final state = AppScope.of(context);
+    final downloads = state.downloads;
+    final picked = await showDownloadAllDialog(
+      context,
+      downloads.plan(state.browse.results),
+    );
+    if (picked != null) downloads.downloadAll(picked);
   }
 }

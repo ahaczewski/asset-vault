@@ -20,6 +20,7 @@ import 'package:asset_vault/app/organization.dart';
 import 'package:asset_vault/app/thumbs.dart';
 import 'package:asset_vault/epic/epic.dart';
 import 'package:asset_vault/main.dart';
+import 'package:asset_vault/ui/download_all_dialog.dart';
 import 'package:asset_vault/ui/downloads_dialog.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
@@ -144,6 +145,12 @@ Future<void> main() async {
   await settle();
   await shot(out, 'legacy');
   browse.clearSelection();
+  final page = findAll((w) => w is Scaffold).first;
+  showDownloadAllDialog(page, state.downloads.plan(browse.results)).ignore();
+  await settle(2);
+  await shot(out, 'download-all');
+  Navigator.of(page, rootNavigator: true).pop();
+  await settle();
   browse.update((q) => q.legacy = null);
 
   final context = findAll((w) => w is Scaffold).first;

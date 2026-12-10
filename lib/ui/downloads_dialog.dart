@@ -69,12 +69,23 @@ class _JobList extends StatelessWidget {
                       itemBuilder: (context, i) => _JobTile(jobs[i]),
                     ),
             ),
-            if (jobs.any((j) => !j.active))
+            if (jobs.isNotEmpty)
               Padding(
                 padding: const EdgeInsets.all(8),
-                child: TextButton(
-                  onPressed: downloads.clearFinished,
-                  child: const Text('Clear finished'),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    if (jobs.any((j) => j.active))
+                      TextButton(
+                        onPressed: downloads.cancelAll,
+                        child: const Text('Cancel all'),
+                      ),
+                    if (jobs.any((j) => !j.active))
+                      TextButton(
+                        onPressed: downloads.clearFinished,
+                        child: const Text('Clear finished'),
+                      ),
+                  ],
                 ),
               ),
           ],

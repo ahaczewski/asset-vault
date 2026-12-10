@@ -90,6 +90,70 @@ class DownloadFailed implements Exception {
   String toString() => message;
 }
 
+enum PlannedKind {
+  download('Download'),
+  update('Update'),
+  resume('Resume');
+
+  const PlannedKind(this.label);
+  final String label;
+}
+
+/// A download [Downloads.plan] would queue: [asset]'s [version] with
+/// [accountId] for [platform].
+class PlannedDownload {
+  PlannedDownload(
+    this.asset,
+    this.accountId,
+    this.version,
+    this.platform,
+    this.kind, {
+    required this.engine,
+    this.engines = const [],
+  });
+
+  final Asset asset;
+  final String accountId;
+  final ProjectVersion version;
+  final String platform;
+  final PlannedKind kind;
+
+  /// The engine version [version] is for, e.g. `UE_5.4`.
+  final String engine;
+
+  /// Engine versions a [PlannedKind.download] can switch to with
+  /// [forEngine], oldest first. Empty for updates and resumes: they are tied
+  /// to the artifact in the vault.
+  final List<String> engines;
+
+  /// This download for [engine] when [engines] offers it, else this one.
+  PlannedDownload forEngine(String engine) {
+    if (engine == this.engine || !engines.contains(engine)) return this;
+    final v = pickArtifact(asset.byAccount[accountId]!, engine)!.version;
+    return PlannedDownload(
+      asset,
+      accountId,
+      v,
+      pickPlatform(v),
+      kind,
+      engine: engine,
+      engines: engines,
+    );
+  }
+}
+
+/// What [Downloads.downloadAll] would queue for a set of assets.
+class DownloadPlan {
+  DownloadPlan(this.downloads, this.skipped);
+
+  /// One per artifact, newest engine version for new downloads.
+  final List<PlannedDownload> downloads;
+
+  /// Assets nothing is queued for: current in the vault, already
+  /// downloading or installing, or nothing to download.
+  final int skipped;
+}
+
 /// The vault: its entries by artifact id, the download queue, and per-asset
 /// [AssetFlag] bits for badges and filters.
 ///
@@ -204,8 +268,9 @@ class Downloads extends ChangeNotifier {
 
   /// Queues a download of [version] of [asset] with [accountId] (one of
   /// [Asset.byAccount]) for [platform]. Returns the job already queued or
-  /// running for that artifact, if any. Throws [StateError] while the
-  /// artifact is being installed.
+  /// running for that artifact, if any; either way it starts before the
+  /// other queued jobs. Throws [StateError] while the artifact is being
+  /// installed.
   DownloadJob download(
     Asset asset,
     String accountId,
@@ -214,7 +279,7 @@ class Downloads extends ChangeNotifier {
   ) {
     final item = asset.byAccount[accountId];
     if (item == null) throw ArgumentError.value(accountId, 'accountId');
-    return _enqueue(
+    final job = _enqueue(
       DownloadJob._(
         asset.key,
         asset.title,
@@ -224,6 +289,16 @@ class Downloads extends ChangeNotifier {
         platform,
       ),
     );
+    // Asked for by itself (a click, an install waiting for it): it must not
+    // sit for hours behind a bulk queue.
+    if (!_batching && job.state == JobState.queued) {
+      final first = jobs.indexWhere((j) => j.state == JobState.queued);
+      jobs
+        ..remove(job)
+        ..insert(first, job);
+      notifyListeners();
+    }
+    return job;
   }
 
   /// Queues [job] again as a new job (after a failure or cancel).
@@ -238,6 +313,101 @@ class Downloads extends ChangeNotifier {
     ),
   );
 
+  /// What [downloadAll] would queue for [assets], see [planFor]. Makes no
+  /// requests: manifests are fetched by the jobs.
+  DownloadPlan plan(Iterable<Asset> assets) {
+    final downloads = <PlannedDownload>[];
+    var skipped = 0;
+    for (final a in assets) {
+      final mine = planFor(a);
+      if (mine.isEmpty) skipped++;
+      downloads.addAll(mine);
+    }
+    return DownloadPlan(downloads, skipped);
+  }
+
+  /// The downloads that bring [a] up to date in the vault, empty when there
+  /// is nothing to do. With vault entries: each incomplete one (resumed)
+  /// and each with [updateAvailable], for the entry's account and platform
+  /// when known; no further engine version is added. Without: the newest
+  /// engine version's artifact with the first owner, for [pickPlatform].
+  /// Artifacts downloading or installing are left alone; an asset not in
+  /// the vault with any of them downloading gets nothing.
+  List<PlannedDownload> planFor(Asset a) {
+    final versions = a.item.projectVersions;
+    final out = <PlannedDownload>[];
+    var inVault = false;
+    for (final v in versions) {
+      final e = entries[v.artifactId];
+      if (e == null) continue;
+      inVault = true;
+      if (isBusy(v.artifactId)) continue;
+      for (final owner in [?e.accountId, ...a.owners]) {
+        final item = a.byAccount[owner];
+        final own = item?.projectVersions
+            .where((x) => x.artifactId == v.artifactId)
+            .firstOrNull;
+        if (own == null) continue;
+        if (!e.complete || updateAvailable(e, item!)) {
+          final engines = [...own.engineVersions]..sort(compareEngineVersions);
+          out.add(
+            PlannedDownload(
+              a,
+              owner,
+              own,
+              e.platform ?? pickPlatform(own),
+              e.complete ? PlannedKind.update : PlannedKind.resume,
+              engine: engines.lastOrNull ?? '',
+            ),
+          );
+        }
+        break;
+      }
+    }
+    if (inVault || versions.any((v) => isBusy(v.artifactId))) return out;
+    final account = a.owners.first;
+    final item = a.byAccount[account]!;
+    final engines = engineVersionsOf(item);
+    final choice = engines.isEmpty ? null : pickArtifact(item, engines.last);
+    if (choice == null) return out;
+    return [
+      PlannedDownload(
+        a,
+        account,
+        choice.version,
+        pickPlatform(choice.version),
+        PlannedKind.download,
+        engine: engines.last,
+        engines: engines,
+      ),
+    ];
+  }
+
+  /// Queues [planned] (from [plan], possibly [PlannedDownload.forEngine])
+  /// at once, updating the queue and flags once, so thousands do not stall
+  /// the UI. Downloads that cannot start any more (installing now, account
+  /// removed, done or started since [plan]) are left out.
+  List<DownloadJob> downloadAll(Iterable<PlannedDownload> planned) =>
+      _batched(() {
+        final out = <DownloadJob>[];
+        for (final d in planned) {
+          // The plan may be stale: a download finished while the user chose.
+          final still = planFor(d.asset).any(
+            (f) =>
+                f.kind == d.kind &&
+                (d.kind == PlannedKind.download ||
+                    f.version.artifactId == d.version.artifactId),
+          );
+          if (!still) continue;
+          try {
+            out.add(download(d.asset, d.accountId, d.version, d.platform));
+          } on StateError {
+            // Changed since the plan was made; the rest still goes.
+          }
+        }
+        return out;
+      });
+
   DownloadJob _enqueue(DownloadJob job) {
     final running = _active[job.artifactId];
     if (running != null) return running;
@@ -249,9 +419,28 @@ class Downloads extends ChangeNotifier {
     }
     jobs.add(job);
     _active[job.artifactId] = job;
+    _settle();
+    return job;
+  }
+
+  bool _batching = false;
+
+  /// Runs [run] with one queue pump and flag rebuild at its end instead of
+  /// one per job.
+  T _batched<T>(T Function() run) {
+    _batching = true;
+    try {
+      return run();
+    } finally {
+      _batching = false;
+      _settle();
+    }
+  }
+
+  void _settle() {
+    if (_batching) return;
     _pump();
     _reindex();
-    return job;
   }
 
   /// The complete vault entry of [version]: as it is when the vault has one,
@@ -293,6 +482,13 @@ class Downloads extends ChangeNotifier {
     }
   }
 
+  /// Cancels every queued and running download, see [cancel].
+  void cancelAll() => _batched(() {
+    for (final j in [...jobs.where((j) => j.active)]) {
+      cancel(j);
+    }
+  });
+
   /// Cancels the downloads of [accountId] and waits until they stopped, so
   /// none asks for its tokens any more.
   Future<void> cancelAccount(String accountId) async {
@@ -312,9 +508,7 @@ class Downloads extends ChangeNotifier {
   Future<void> shutdown({Duration limit = const Duration(seconds: 30)}) async {
     final deadline = DateTime.now().add(limit);
     final running = [...jobs.where((j) => j.active)];
-    for (final j in running) {
-      cancel(j);
-    }
+    cancelAll();
     await Future.wait([
       for (final j in running) j.result.then<void>((_) {}, onError: (_) {}),
     ]).timeout(limit, onTimeout: () => const []);
@@ -486,8 +680,7 @@ class Downloads extends ChangeNotifier {
         job._result.completeError(DownloadFailed(error ?? 'Download failed.'));
     }
     job.notifyListeners();
-    _pump();
-    _reindex();
+    _settle();
   }
 
   void _reindex() {

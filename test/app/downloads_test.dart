@@ -13,6 +13,7 @@ import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 
 import '../epic/helpers.dart';
+import '../vault/vault_helpers.dart' show makeEntry;
 import 'fake.dart';
 import 'fake_fab.dart';
 
@@ -525,6 +526,273 @@ void main() {
     await install;
     await quit;
     expect(stopped, isTrue);
+  });
+
+  group('download all', () {
+    Map<String, dynamic> versions(
+      String id,
+      List<(String, String, List<String>)> vs,
+    ) => item(id)
+      ..['projectVersions'] = [
+        for (final (artifact, engine, platforms) in vs)
+          {
+            'artifactId': artifact,
+            'engineVersions': [engine],
+            'targetPlatforms': platforms,
+            'buildVersions': [
+              {'platform': 'Windows', 'buildVersion': '1.0'},
+            ],
+          },
+      ];
+
+    Future<void> entry(String artifactId, {bool complete = true}) async {
+      final e = await makeEntry(Vault(downloads.root), artifactId, {
+        'Content/Old.uasset': randomBytes(10, 1),
+      }, platform: 'Windows');
+      if (!complete) File(e.manifestPath).deleteSync();
+    }
+
+    Future<void> settle(List<DownloadJob> jobs) => Future.wait([
+      for (final j in jobs) j.result.then((_) {}, onError: (_) {}),
+    ]);
+
+    test('zero shown assets: nothing planned or queued', () async {
+      await boot(
+        caches: {
+          accountA: [item('1')],
+        },
+      );
+      final plan = downloads.plan(const []);
+      expect(plan.downloads, isEmpty);
+      expect(plan.skipped, 0);
+      expect(downloads.downloadAll(plan.downloads), isEmpty);
+      expect(downloads.jobs, isEmpty);
+    });
+
+    test('one asset not in the vault: its newest engine version with the '
+        'first owner, the host platform when listed; then nothing', () async {
+      fab.builds['Art7a'] = (pack, '1.0');
+      await boot(
+        caches: {
+          accountA: [
+            versions('7', [
+              ('Art7a', 'UE_5.2', ['Windows']),
+              ('Art7b', 'UE_5.4', ['Windows', 'Mac']),
+            ]),
+          ],
+          accountB: [item('7')],
+        },
+      );
+      final plan = downloads.plan([asset('7')]);
+      expect(plan.skipped, 0);
+      final d = plan.downloads.single;
+      expect(d.kind, PlannedKind.download);
+      expect(d.version.artifactId, 'Art7b');
+      expect(d.engine, 'UE_5.4');
+      expect(d.engines, ['UE_5.2', 'UE_5.4']);
+      expect(d.accountId, accountA);
+      expect(d.platform, hostPlatform);
+      expect(d.forEngine('UE_5.9'), same(d), reason: 'not offered');
+      final older = d.forEngine('UE_5.2');
+      expect(older.version.artifactId, 'Art7a');
+      expect(older.platform, 'Windows', reason: 'the only one listed');
+      expect(older.forEngine('UE_5.4').version.artifactId, 'Art7b');
+      await settle(downloads.downloadAll([older]));
+      expect(downloads.entries.keys, ['Art7a']);
+      expect(downloads.entries['Art7a']!.complete, isTrue);
+      final again = downloads.plan([asset('7')]);
+      expect(again.downloads, isEmpty);
+      expect(again.skipped, 1);
+    });
+
+    test('many: new, current, outdated, incomplete, nothing to download and '
+        'already queued; one queue update; manifests fetched by the jobs '
+        'only', () async {
+      final nothing = item('5')..['projectVersions'] = [];
+      for (final id in ['4', '6', '8a', '8b']) {
+        fab.builds['Art$id'] = (pack, '1.0');
+      }
+      fab.builds['Art3'] = (pack, '2.0');
+      await boot(
+        caches: {
+          accountA: [
+            item('1'),
+            item('2'),
+            item('3', build: '2.0'),
+            item('4'),
+            nothing,
+            item('6'),
+            versions('8', [
+              ('Art8a', 'UE_5.2', ['Windows']),
+              ('Art8b', 'UE_5.4', ['Windows']),
+            ]),
+          ],
+        },
+      );
+      await entry('Art2');
+      await entry('Art3');
+      await entry('Art4', complete: false);
+      await entry('Art8a');
+      await downloads.refresh();
+      fab.chunkDelay = const Duration(milliseconds: 50);
+      final queued = start('6');
+      expect(fab.manifestRequests, isEmpty);
+
+      final shown = state.browse.results;
+      expect(shown, hasLength(7));
+      final plan = downloads.plan(shown);
+      expect(
+        {for (final d in plan.downloads) d.version.artifactId: d.kind},
+        {
+          'Art1': PlannedKind.download,
+          'Art3': PlannedKind.update,
+          'Art4': PlannedKind.resume,
+        },
+      );
+      expect(plan.downloads[1].engines, isEmpty, reason: 'tied to the vault');
+      expect(plan.downloads[1].engine, 'UE_5.3');
+      expect(plan.skipped, 4, reason: '2 current, 5 nothing, 6 and 8');
+
+      var notes = 0;
+      downloads.addListener(() => notes++);
+      final jobs = downloads.downloadAll(plan.downloads);
+      expect(notes, lessThan(4), reason: 'not one update per job');
+      expect(jobs.map((j) => j.state), [
+        JobState.running,
+        JobState.queued,
+        JobState.queued,
+      ], reason: 'one slot was free');
+      expect(fab.manifestRequests, isEmpty, reason: 'none at enqueue time');
+      fab.chunkDelay = Duration.zero;
+      await settle([...jobs, queued]);
+      expect(jobs.map((j) => j.state), everyElement(JobState.done));
+      expect(fab.manifestRequests, hasLength(4), reason: 'one per job');
+      expect(downloads.entries['Art3']!.buildVersion, '2.0');
+      expect(downloads.entries['Art4']!.complete, isTrue);
+      expect(downloads.entries, isNot(contains('Art8b')));
+
+      final again = downloads.plan(shown);
+      expect(again.downloads, isEmpty);
+      expect(again.skipped, 7);
+    });
+
+    test('a plan gone stale while the user chose queues only what is still '
+        'missing', () async {
+      await boot(
+        caches: {
+          accountA: [item('1'), item('3')],
+        },
+      );
+      final plan = downloads.plan(state.browse.results);
+      expect(plan.downloads, hasLength(2));
+      await start('1').result;
+      final jobs = downloads.downloadAll(plan.downloads);
+      expect(jobs.map((j) => j.artifactId), ['Art3']);
+      await settle(jobs);
+    });
+
+    test('a failing job does not stop the rest; running it twice queues '
+        'nothing twice and then only what failed', () async {
+      fab.builds.remove('Art2');
+      await boot(
+        caches: {
+          accountA: [item('1'), item('2'), item('3')],
+        },
+        parallel: 1,
+      );
+      final shown = state.browse.results;
+      final jobs = downloads.downloadAll(downloads.plan(shown).downloads);
+      expect(jobs, hasLength(3));
+      expect(downloads.plan(shown).downloads, isEmpty, reason: 'all queued');
+      expect(downloads.downloadAll(downloads.plan(shown).downloads), isEmpty);
+      await settle(jobs);
+      expect(jobs.map((j) => j.state), [
+        JobState.done,
+        JobState.failed,
+        JobState.done,
+      ]);
+
+      fab.builds['Art2'] = (plugin, '1.0');
+      final retry = downloads.plan(shown);
+      expect(retry.downloads.map((d) => d.version.artifactId), ['Art2']);
+      await settle(downloads.downloadAll(retry.downloads));
+      expect(downloads.entries.values.where((e) => e.complete), hasLength(3));
+      expect(downloads.plan(shown).downloads, isEmpty);
+    });
+
+    test('an asset asked for by itself starts before the rest of a bulk '
+        'queue, whether new or already queued', () async {
+      fab.builds['Art3'] = (pack, '1.0');
+      fab.builds['Art4'] = (pack, '1.0');
+      await boot(
+        caches: {
+          accountA: [item('1'), item('2'), item('3')],
+          accountB: [item('4')],
+        },
+        parallel: 1,
+      );
+      final shown = state.browse.results;
+      final planned = downloads.plan(shown).downloads;
+      final bulk = downloads.downloadAll(
+        planned.where((d) => d.version.artifactId != 'Art4'),
+      );
+      expect(bulk.map((j) => j.artifactId), ['Art1', 'Art2', 'Art3']);
+      DownloadJob single(String artifact) {
+        final d = planned.singleWhere((d) => d.version.artifactId == artifact);
+        return downloads.download(d.asset, d.accountId, d.version, d.platform);
+      }
+
+      expect(single('Art3'), same(bulk[2]), reason: 'already queued');
+      final fresh = single('Art4');
+      expect(downloads.jobs.map((j) => j.artifactId), [
+        'Art1',
+        'Art4',
+        'Art3',
+        'Art2',
+      ]);
+      await settle([...bulk, fresh]);
+      expect(downloads.entries.values.where((e) => e.complete), hasLength(4));
+    });
+
+    test('cancel all stops every queued and running job at once; running '
+        'again resumes', () async {
+      final ids = [for (var i = 10; i < 40; i++) '$i'];
+      for (final id in ids) {
+        fab.builds['Art$id'] = (pack, '1.0');
+      }
+      await boot(caches: {accountA: ids.map(item).toList()});
+      fab.chunkDelay = const Duration(milliseconds: 50);
+      final shown = state.browse.results;
+      final jobs = downloads.downloadAll(downloads.plan(shown).downloads);
+      expect(jobs, hasLength(30));
+      final started = Completer<void>();
+      jobs.first.addListener(() {
+        if (jobs.first.bytesDone > 0 && !started.isCompleted) {
+          started.complete();
+        }
+      });
+      await started.future;
+      downloads.cancelAll();
+      expect(
+        jobs.where((j) => j.state == JobState.queued),
+        isEmpty,
+        reason: 'queued ones are cancelled without starting',
+      );
+      await settle(jobs);
+      expect(jobs.map((j) => j.state), everyElement(JobState.cancelled));
+      expect(downloads.busy, isFalse);
+
+      fab.chunkDelay = Duration.zero;
+      final again = downloads.plan(shown);
+      expect(again.downloads, hasLength(30));
+      expect(
+        again.downloads.map((d) => d.kind),
+        contains(PlannedKind.resume),
+        reason: 'partial ones resume',
+      );
+      await settle(downloads.downloadAll(again.downloads));
+      expect(downloads.entries.values.where((e) => e.complete), hasLength(30));
+    });
   });
 
   group('projects', () {

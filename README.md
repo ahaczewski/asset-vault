@@ -7,6 +7,7 @@ Why another launcher replacement:
 - **Several Epic accounts in one library.** An asset owned by two accounts shows once, with both owners; pick which account downloads it.
 - **Open source.** You can read exactly what happens with your Epic login: the app talks only to Epic and Fab, with no telemetry and no other services.
 - **Legacy Marketplace items.** Assets from the old Unreal Engine Marketplace that the Fab library no longer lists (delisted packs, old plugin versions) show up too, marked Legacy, and still download.
+- **Batch downloads.** Filter the grid (for example to Legacy only or Update available), click **Download all shown**, untick what you do not want and pick engine versions; the queue runs two at a time and resumes after a cancel or restart.
 - **Vault and one-click install.** Builds are kept per engine version in the Epic launcher's vault layout. **Install to <project>** downloads the right build for the project's engine and copies the plugin or merges the asset pack into the project. An update replaces a vault build only once the new one is complete.
 
 ## Screenshots
@@ -19,6 +20,8 @@ Why another launcher replacement:
 | Engine and account pickers, install buttons | Asset description |
 | ![Legacy only](docs/screenshots/legacy.png) | ![Downloads and vault](docs/screenshots/downloads.png) |
 | Legacy Marketplace items | Downloads and vault |
+| ![Download all shown](docs/screenshots/download-all.png) | |
+| Queue every shown asset, with a selection and engine version per asset | |
 
 ## Install
 
