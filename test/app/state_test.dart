@@ -505,6 +505,13 @@ void main() {
         );
         await cache.init();
         final got = <String, File?>{};
+        // Polled: a loaded CI runner takes far longer than a fixed delay.
+        Future<void> until(bool Function() done) async {
+          for (var i = 0; i < 100 && !done(); i++) {
+            await Future<void>.delayed(const Duration(milliseconds: 50));
+          }
+        }
+
         final reqs = [
           for (var i = 0; i < 100; i++)
             cache.request('https://h/$i', (f) => got['$i'] = f),
@@ -516,11 +523,11 @@ void main() {
         }
         gates['/0']!.complete();
         gates['/1']!.complete();
-        await Future<void>.delayed(const Duration(milliseconds: 50));
+        await until(() => started.length == 4);
         expect(started, ['/0', '/1', '/99', '/98']);
         gates['/99']!.complete();
         gates['/98']!.complete();
-        await Future<void>.delayed(const Duration(milliseconds: 50));
+        await until(() => got.length == 4);
         expect(got.keys.toSet(), {'0', '1', '98', '99'});
         expect(got['0']!.readAsBytesSync(), [1, 2, 3]);
         expect(cache.downloads, 4);
