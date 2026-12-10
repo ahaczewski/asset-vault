@@ -190,6 +190,7 @@ class Downloads extends ChangeNotifier {
   final jobs = <DownloadJob>[];
   final _active = <String, DownloadJob>{};
   final _installing = <String, int>{};
+  final _deleting = <String>{};
 
   /// Entries no library asset lists (other tools, removed listings).
   List<VaultEntry> orphans = [];
@@ -204,13 +205,16 @@ class Downloads extends ChangeNotifier {
       _active[artifactId] ??
       jobs.reversed.where((j) => j.artifactId == artifactId).firstOrNull;
 
-  bool get busy => _active.isNotEmpty || _installing.isNotEmpty;
+  bool get busy =>
+      _active.isNotEmpty || _installing.isNotEmpty || _deleting.isNotEmpty;
 
   /// Why the vault folder could not be listed; null when it could.
   String? error;
   int _generation = 0;
   bool isBusy(String artifactId) =>
-      _active.containsKey(artifactId) || _installing.containsKey(artifactId);
+      _active.containsKey(artifactId) ||
+      _installing.containsKey(artifactId) ||
+      _deleting.contains(artifactId);
 
   // A vault folder the user chose is never created implicitly: missing, it
   // is most likely on a drive that is not plugged in.
@@ -414,6 +418,9 @@ class Downloads extends ChangeNotifier {
     if (_installing.containsKey(job.artifactId)) {
       throw StateError('${job.title} is being installed.');
     }
+    if (_deleting.contains(job.artifactId)) {
+      throw StateError('${job.title} is being deleted from the vault.');
+    }
     if (!library.accounts.any((a) => a.id == job.accountId)) {
       throw StateError('The account was removed.');
     }
@@ -523,13 +530,34 @@ class Downloads extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Deletes the vault entry of [artifactId]. Throws [StateError] while it
-  /// downloads or installs.
+  /// Deletes the vault entry of [artifactId]; until it is gone, downloads
+  /// and installs of it are refused. Throws [StateError] while it downloads,
+  /// installs or is already being deleted.
   Future<void> delete(String artifactId) async {
     if (isBusy(artifactId)) {
       throw StateError('It is downloading or being installed.');
     }
-    await _deleteEntry(root, artifactId);
+    _deleting.add(artifactId);
+    notifyListeners();
+    try {
+      await _deleteEntry(root, artifactId);
+    } finally {
+      _deleting.remove(artifactId);
+      await refresh();
+    }
+  }
+
+  /// Deletes the partly downloaded update of the complete entry of
+  /// [artifactId] (see [Vault.discardUpdate]), keeping its build. Does
+  /// nothing for a missing or incomplete entry. Throws [StateError] while it
+  /// downloads or installs.
+  Future<void> discardUpdate(String artifactId) async {
+    if (isBusy(artifactId)) {
+      throw StateError('It is downloading or being installed.');
+    }
+    if (entries[artifactId]?.complete != true) return;
+    // Held like an install so no download of it starts meanwhile.
+    await withEntry(artifactId, (_) => _discardUpdate(root, artifactId));
     await refresh();
   }
 
@@ -538,13 +566,16 @@ class Downloads extends ChangeNotifier {
 
   /// Runs [use] with the complete entry of [artifactId] while blocking
   /// downloads and deletes of it. Throws [StateError] when it is missing,
-  /// incomplete or downloading.
+  /// incomplete, downloading or being deleted.
   Future<T> withEntry<T>(
     String artifactId,
     Future<T> Function(VaultEntry e) use,
   ) async {
     final e = entries[artifactId];
-    if (e == null || !e.complete || _active.containsKey(artifactId)) {
+    if (e == null ||
+        !e.complete ||
+        _active.containsKey(artifactId) ||
+        _deleting.contains(artifactId)) {
       throw StateError('$artifactId is not fully in the vault.');
     }
     _installing[artifactId] = (_installing[artifactId] ?? 0) + 1;
@@ -730,6 +761,8 @@ Future<void> _deleteEntry(String root, String artifactId) => Isolate.run(() {
   }
   return Vault(root).delete(artifactId);
 });
+Future<void> _discardUpdate(String root, String artifactId) =>
+    Isolate.run(() => Vault(root).discardUpdate(artifactId));
 Future<int> _diskSize(String root, VaultEntry e) =>
     Isolate.run(() => Vault(root).diskSize(e));
 

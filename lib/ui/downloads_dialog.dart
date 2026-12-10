@@ -258,6 +258,8 @@ class _EntryTileState extends State<_EntryTile> {
       ?entry.kind?.name,
       ?entry.platform,
       if (!entry.complete) 'incomplete',
+      if (entry.partialUpdate && !downloads.isBusy(entry.artifactId))
+        'update partly downloaded',
       if (orphan) 'not in library',
     ].join(' - ');
     return ListTile(
@@ -286,6 +288,14 @@ class _EntryTileState extends State<_EntryTile> {
                 ? null
                 : () => deleteFromVault(context, entry),
           ),
+          if (entry.partialUpdate)
+            IconButton(
+              tooltip: 'Discard partial update',
+              icon: const Icon(Icons.delete_sweep_outlined),
+              onPressed: downloads.isBusy(entry.artifactId)
+                  ? null
+                  : () => discardPartialUpdate(context, entry),
+            ),
         ],
       ),
     );

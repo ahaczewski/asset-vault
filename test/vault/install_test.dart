@@ -405,4 +405,89 @@ void main() {
     expect(j, containsPair('accountId', 'a' * 32));
     expect(j, containsPair('assetNamespace', 'ns'));
   });
+
+  test('a partial update next to a complete build changes no install: '
+      'plugin to project and engine, asset pack, new project', () async {
+    // Every file of the old build, changed, plus new ones, partials and a
+    // stale data.old, as a cancelled update and an earlier swap leave them.
+    Future<VaultEntry> withPartialUpdate(VaultEntry e) async {
+      final m = await e.readManifest();
+      for (final staged in ['data.new', 'data.old']) {
+        for (final f in m.files) {
+          final path = p.joinAll([e.dir, staged, ...f.path.split('/')]);
+          await File(path).create(recursive: true);
+          await File(path).writeAsString('v2 ${f.path}');
+          await File('$path.avpart').writeAsString('partial');
+        }
+        final extra = p.posix.join(p.posix.dirname(m.files.first.path), 'X');
+        await File(
+          p.joinAll([e.dir, staged, ...extra.split('/')]),
+        ).create(recursive: true);
+      }
+      final again = (await vault.lookup(e.artifactId))!;
+      expect(again.complete, isTrue);
+      expect(again.partialUpdate, isTrue);
+      return again;
+    }
+
+    // Every installed file holds what data/ holds.
+    void expectCopy(VaultEntry e, String dest, String from) {
+      for (final rel in tree(dest)..remove(installMarker)) {
+        expect(
+          File(p.joinAll([dest, ...rel.split('/')])).readAsStringSync(),
+          File(
+            p.joinAll([e.dir, 'data', ...'$from$rel'.split('/')]),
+          ).readAsStringSync(),
+          reason: rel,
+        );
+      }
+    }
+
+    final plug = await withPartialUpdate(await plugin());
+    await installPluginToProject(plug, uproject);
+    expect(tree(game('Plugins')), {
+      'Foo/Foo.uplugin',
+      'Foo/Source/Foo.cpp',
+      'Foo/Binaries/Mac/libFoo.dylib',
+      'Foo/.assetvault.json',
+    });
+    expectCopy(plug, game('Plugins/Foo'), '$mp/Foo_5.4/');
+
+    final engine = p.join(tmp.path, 'UE_5.4');
+    await Directory(
+      p.join(engine, 'Engine', 'Plugins'),
+    ).create(recursive: true);
+    await installPluginToEngine(plug, engine);
+    final engineCopy = p.join(engine, 'Engine', 'Plugins', 'Marketplace');
+    expect(tree(engineCopy), {
+      'Foo_5.4/Foo.uplugin',
+      'Foo_5.4/Source/Foo.cpp',
+      'Foo_5.4/Binaries/Mac/libFoo.dylib',
+      'Foo_5.4/Intermediate/Build/x.o',
+      'Foo_5.4/.assetvault.json',
+    });
+    expectCopy(plug, p.join(engineCopy, 'Foo_5.4'), '$mp/Foo_5.4/');
+
+    final pack = await withPartialUpdate(
+      await makeEntry(vault, 'Pack', {
+        'Content/Pack/A.uasset': bytes('a'),
+        'Content/Pack/Sub/B.uasset': bytes('b'),
+      }),
+    );
+    expect((await planAssetPack(pack, uproject)).add, hasLength(2));
+    await installAssetPack(pack, uproject);
+    expect(tree(game('Content')), {'Pack/A.uasset', 'Pack/Sub/B.uasset'});
+    expectCopy(pack, game('Content'), 'Content/');
+
+    final sample = await withPartialUpdate(
+      await makeEntry(vault, 'Sample', {
+        'Sample.uproject': bytes('{}'),
+        'Content/Maps/M.umap': bytes('m'),
+      }),
+    );
+    final target = p.join(tmp.path, 'New');
+    await createProject(sample, target);
+    expect(tree(target), {'Sample.uproject', 'Content/Maps/M.umap'});
+    expectCopy(sample, target, '');
+  });
 }

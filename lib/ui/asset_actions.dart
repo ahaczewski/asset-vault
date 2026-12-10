@@ -140,7 +140,7 @@ class _AssetActionsState extends State<AssetActions> {
 }
 
 /// The vault state of one build: Download, progress with Cancel, In vault
-/// with Reveal and Delete, or Update.
+/// with Reveal and Delete, or Update; Discard for a partial update.
 class _VaultRow extends StatelessWidget {
   const _VaultRow({
     required this.asset,
@@ -213,6 +213,9 @@ class _VaultRow extends StatelessWidget {
         ),
       );
     }
+    if (entry != null && entry.partialUpdate) {
+      note = '${note == null ? '' : '$note '}Update partly downloaded.';
+    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -233,6 +236,14 @@ class _VaultRow extends StatelessWidget {
                 tooltip: 'Delete from vault',
                 icon: const Icon(Icons.delete_outline),
                 onPressed: () => deleteFromVault(context, entry),
+              ),
+            if (entry != null && entry.partialUpdate)
+              IconButton(
+                tooltip: 'Discard partial update',
+                icon: const Icon(Icons.delete_sweep_outlined),
+                onPressed: downloads.isBusy(entry.artifactId)
+                    ? null
+                    : () => discardPartialUpdate(context, entry),
               ),
           ],
         ),
@@ -257,6 +268,30 @@ Future<void> deleteFromVault(BuildContext context, VaultEntry entry) async {
   if (!ok) return;
   try {
     await downloads.delete(entry.artifactId);
+  } on Object catch (e) {
+    if (context.mounted) tell(context, describeError(e), error: true);
+  }
+}
+
+/// Asks, then deletes the partly downloaded update of [entry], keeping the
+/// build in the vault.
+Future<void> discardPartialUpdate(
+  BuildContext context,
+  VaultEntry entry,
+) async {
+  final downloads = AppScope.of(context).downloads;
+  final ok = await confirm(
+    context,
+    'Discard the partial update of ${entry.title}?',
+    'This deletes the partly downloaded update in ${entry.dir}. The current '
+        'build${entry.buildVersion == null ? '' : ' ${entry.buildVersion}'} '
+        'stays in the vault and can still be installed.\n\n'
+        'Downloading the update again starts it over.',
+    ok: 'Discard',
+  );
+  if (!ok) return;
+  try {
+    await downloads.discardUpdate(entry.artifactId);
   } on Object catch (e) {
     if (context.mounted) tell(context, describeError(e), error: true);
   }

@@ -13,7 +13,7 @@ import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 
 import '../epic/helpers.dart';
-import '../vault/vault_helpers.dart' show makeEntry;
+import '../vault/vault_helpers.dart' show makeEntry, tree;
 import 'fake.dart';
 import 'fake_fab.dart';
 
@@ -346,9 +346,33 @@ void main() {
     expect(downloads.orphans.first.title, 'From EGL');
     await downloads.delete('EglThing');
     expect(Directory(p.join(vault, 'EglThing')).existsSync(), isFalse);
+
     await expectLater(downloads.delete('MyStuff'), throwsA(isA<Error>()));
     expect(Directory(p.join(vault, 'MyStuff', 'Data')).existsSync(), isTrue);
     expect(downloads.entries.keys, ['MyStuff']);
+  });
+
+  test('while an entry is being deleted, downloads, installs, discards '
+      'and a second delete of it are refused', () async {
+    await boot(
+      caches: {
+        accountA: [item('1')],
+      },
+    );
+    await start('1').result;
+    final deleting = downloads.delete('Art1');
+    expect(downloads.isBusy('Art1'), isTrue);
+    expect(() => start('1'), throwsStateError);
+    await expectLater(
+      downloads.withEntry('Art1', (e) async => e),
+      throwsStateError,
+    );
+    await expectLater(downloads.discardUpdate('Art1'), throwsStateError);
+    await expectLater(downloads.delete('Art1'), throwsStateError);
+    await deleting;
+    expect(downloads.isBusy('Art1'), isFalse);
+    expect(Directory(p.join(tmp.path, 'vault', 'Art1')).existsSync(), isFalse);
+    expect((await start('1').result).complete, isTrue);
   });
 
   test('delete and vault moves are refused while busy; moving the vault '
@@ -925,6 +949,139 @@ void main() {
         hasLength(1),
         reason: 'a flow holding the lock installs inside it',
       );
+    });
+
+    test('a failed update leaves the old build installable as it was; '
+        'discarding it keeps that build; updating again completes', () async {
+      await boot(
+        caches: {
+          accountA: [item('1', build: '2.0')],
+        },
+      );
+      await start('1').result;
+      final v1 = pack.files;
+      final v2 = {...v1}..remove('Content/Pack/F9.uasset');
+      for (final i in [5, 6, 7, 8]) {
+        v2['Content/Pack/F$i.uasset'] = randomBytes(500, 100 + i);
+      }
+      v2['Content/Pack/New.uasset'] = randomBytes(500, 200);
+      final build2 = TestBuild(v2, seed: 7);
+      fab.builds['Art1'] = (build2, '2.0');
+      // Fails inside F7 after its first parts were written.
+      final m = build2.manifest;
+      final f7 = m.files.firstWhere((f) => f.path.endsWith('F7.uasset'));
+      fab.missingChunks.add(
+        chunkPath(m.chunks[f7.parts[2].guid]!, m.featureLevel),
+      );
+      final failed = start('1');
+      await expectLater(failed.result, throwsA(isA<DownloadFailed>()));
+
+      var e = downloads.entries['Art1']!;
+      final staged = tree(p.join(e.dir, 'data.new'));
+      expect(staged, contains('Content/Pack/F0.uasset'), reason: 'seeded');
+      expect(staged, contains('Content/Pack/F7.uasset.avpart'));
+      expect(e.complete, isTrue);
+      expect(e.partialUpdate, isTrue);
+      expect(e.buildVersion, '1.0');
+      final manifest = File(e.manifestPath).readAsBytesSync();
+      final json = File(p.join(e.dir, 'vault.json')).readAsStringSync();
+
+      final content = p.join(tmp.path, 'Game', 'Content');
+      Future<void> expectV1Installs() async {
+        if (Directory(content).existsSync()) {
+          Directory(content).deleteSync(recursive: true);
+        }
+        await state.projects.installPack('Art1', uproject);
+        expect(tree(content), {
+          for (final k in v1.keys) k.substring('Content/'.length),
+        });
+        for (final f in v1.entries) {
+          expect(
+            File(
+              p.joinAll([tmp.path, 'Game', ...f.key.split('/')]),
+            ).readAsBytesSync(),
+            f.value,
+            reason: f.key,
+          );
+        }
+      }
+
+      await expectV1Installs();
+
+      fab
+        ..missingChunks.clear()
+        ..chunkDelay = const Duration(milliseconds: 50);
+      final running = start('1');
+      await expectLater(downloads.discardUpdate('Art1'), throwsStateError);
+      downloads.cancel(running);
+      await expectLater(running.result, throwsA(isA<DownloadCancelled>()));
+      final installing = Completer<void>();
+      final hold = downloads.withEntry('Art1', (_) => installing.future);
+      await expectLater(downloads.discardUpdate('Art1'), throwsStateError);
+      installing.complete();
+      await hold;
+      expect(Directory(p.join(e.dir, 'data.new')).existsSync(), isTrue);
+
+      Directory(
+        p.join(e.dir, 'data.old', 'Content'),
+      ).createSync(recursive: true);
+      await downloads.discardUpdate('Art1');
+      e = downloads.entries['Art1']!;
+      final kept = {
+        'vault.json',
+        'manifest',
+        for (final k in v1.keys) 'data/$k',
+      };
+      expect(tree(e.dir), kept);
+      expect(Directory(e.dir).listSync().map((d) => p.basename(d.path)), {
+        'vault.json',
+        'manifest',
+        'data',
+      }, reason: 'data.old went too');
+      expect(e.complete, isTrue);
+      expect(e.partialUpdate, isFalse);
+      expect(e.buildVersion, '1.0');
+      expect(File(e.manifestPath).readAsBytesSync(), manifest);
+      expect(File(p.join(e.dir, 'vault.json')).readAsStringSync(), json);
+      await expectV1Installs();
+
+      await downloads.discardUpdate('Art1');
+      expect(tree(e.dir), kept, reason: 'nothing to discard');
+
+      fab.chunkDelay = Duration.zero;
+      e = await start('1').result;
+      expect(e.buildVersion, '2.0');
+      expect(e.partialUpdate, isFalse);
+      expect(tree(e.dir), {
+        'vault.json',
+        'manifest',
+        for (final k in v2.keys) 'data/$k',
+      });
+    });
+
+    test('discarding leaves an incomplete entry alone: its data.new may be '
+        'the verified build of an interrupted swap', () async {
+      await boot(
+        caches: {
+          accountA: [item('1')],
+        },
+      );
+      final vault = Vault(downloads.root);
+      final e = await makeEntry(vault, 'Art1', {
+        'Content/Pack/F0.uasset': randomBytes(500, 0),
+      }, platform: 'Windows');
+      Directory(e.dataDir).renameSync(p.join(e.dir, 'data.new'));
+      File(e.manifestPath).deleteSync();
+      await downloads.refresh();
+      expect(downloads.entries['Art1']!.complete, isFalse);
+      expect(downloads.entries['Art1']!.partialUpdate, isFalse);
+      final before = tree(e.dir);
+      await downloads.discardUpdate('Art1');
+      await vault.discardUpdate('Art1');
+      await downloads.discardUpdate('Missing');
+      await vault.discardUpdate('Missing');
+      expect(tree(e.dir), before);
+      expect(before, contains('data.new/Content/Pack/F0.uasset'));
     });
 
     test('settings persist sort, card size, current project; a vanished '

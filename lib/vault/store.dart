@@ -14,7 +14,12 @@ bool isPlainFolderName(String name) =>
 /// One `<vault>/<artifactId>` folder. Entries written by EGL or another tool
 /// have no [ours] block; their Fab fields are null.
 class VaultEntry {
-  VaultEntry(this.dir, this.json, {required this.complete});
+  VaultEntry(
+    this.dir,
+    this.json, {
+    required this.complete,
+    this.partialUpdate = false,
+  });
 
   /// The entry folder.
   final String dir;
@@ -24,6 +29,10 @@ class VaultEntry {
 
   /// The `manifest` completion marker exists: `data/` holds the whole build.
   final bool complete;
+
+  /// [complete] and a cancelled or failed update left a partial `data.new`
+  /// next to it; installs still use `data/`. See [Vault.discardUpdate].
+  final bool partialUpdate;
 
   String get artifactId => p.basename(dir);
   String get dataDir => p.join(dir, 'data');
@@ -106,10 +115,13 @@ class Vault {
       // Foreign or broken entry.
     }
     if (json['assetVault'] is! Map<String, dynamic>) json.remove('assetVault');
+    final complete = await File(p.join(dir, 'manifest')).exists();
     return VaultEntry(
       dir,
       json,
-      complete: await File(p.join(dir, 'manifest')).exists(),
+      complete: complete,
+      partialUpdate:
+          complete && await Directory(p.join(dir, 'data.new')).exists(),
     );
   }
 
@@ -227,7 +239,26 @@ class Vault {
   /// not exist.
   Future<void> delete(String artifactId) async {
     final d = Directory(_dir(artifactId));
-    if (await d.exists()) await d.delete(recursive: true);
+    if (!await d.exists()) return;
+    // Marker first: an interrupted delete must not leave an entry that looks
+    // complete with files missing.
+    final marker = File(p.join(d.path, 'manifest'));
+    if (await marker.exists()) await marker.delete();
+    await d.delete(recursive: true);
+  }
+
+  /// Deletes the partly downloaded update (`data.new`) of the complete entry
+  /// of [artifactId] and a leftover `data.old`; `data/`, `manifest` and
+  /// `vault.json` stay. Nothing happens when the entry is missing or
+  /// incomplete: there `data.new` may be a verified build the next download
+  /// swaps in. Must not run while the artifact downloads.
+  Future<void> discardUpdate(String artifactId) async {
+    final dir = _dir(artifactId);
+    if (!await File(p.join(dir, 'manifest')).exists()) return;
+    for (final name in ['data.new', 'data.old']) {
+      final d = Directory(p.join(dir, name));
+      if (await d.exists()) await d.delete(recursive: true);
+    }
   }
 
   /// Bytes used on disk by [entry]'s folder (all files, links not followed).

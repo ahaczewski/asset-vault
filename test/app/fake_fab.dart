@@ -25,6 +25,9 @@ class FakeFab {
   /// Answer this many manifest requests with 403 (Epic's throttle).
   int throttle = 0;
 
+  /// Chunk paths (relative to a chunk base) answered with 404.
+  final missingChunks = <String>{};
+
   /// Delay before each chunk response.
   Duration chunkDelay = Duration.zero;
 
@@ -101,7 +104,8 @@ class FakeFab {
     }
     chunkRequests++;
     await Future<void>.delayed(chunkDelay);
-    final c = build.chunkFiles()[segs.skip(2).join('/')];
+    final path = segs.skip(2).join('/');
+    final c = missingChunks.contains(path) ? null : build.chunkFiles()[path];
     if (c == null) {
       r.response.statusCode = 404;
     } else {
