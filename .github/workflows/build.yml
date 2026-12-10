@@ -58,7 +58,7 @@ jobs:
           if-no-files-found: error
 
   build-windows:
-    runs-on: windows-latest
+    runs-on: windows-2022 # windows-latest (Server 2025) lacks unzip for flutter-action and ships VS 2026
     defaults:
       run:
         shell: pwsh
