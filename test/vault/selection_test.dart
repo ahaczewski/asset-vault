@@ -222,10 +222,12 @@ void main() {
       await s.save();
       final again = await Settings.load(environment: env);
       expect(again.vaultPath, '/v');
-      expect(again.projects, ['/p/A.uproject', '/p/B.uproject']);
+      // Stored absolute: on Windows that adds the drive letter.
+      String abs(String x) => p.normalize(p.absolute(x));
+      expect(again.projects, [abs('/p/A.uproject'), abs('/p/B.uproject')]);
       expect(again.json['theme'], 'dark');
       again.removeProject('/p/A.uproject');
-      expect(again.projects, ['/p/B.uproject']);
+      expect(again.projects, [abs('/p/B.uproject')]);
     });
 
     test('damaged file gives defaults and is kept as .bad before the first '

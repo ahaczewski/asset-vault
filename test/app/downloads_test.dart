@@ -435,7 +435,7 @@ void main() {
     expect(downloads.error, contains('Cannot read the vault folder'));
     expect(downloads.loaded, isTrue);
     expect(downloads.busy, isFalse);
-  });
+  }, skip: Platform.isWindows ? 'needs POSIX permissions' : null);
 
   test('a missing chosen vault folder (unplugged drive) is an error, never '
       're-created; the default one is created by the first download', () async {
