@@ -2,12 +2,12 @@ import 'dart:convert';
 import 'dart:isolate';
 import 'dart:typed_data';
 
-import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 
 import 'auth.dart';
 import 'common.dart';
 import 'manifest.dart';
+import 'sha1.dart';
 
 /// One entry of the Fab library (`results[]` of the library endpoint).
 /// Tolerates nulls everywhere; [json] keeps the raw object for caching.
@@ -429,7 +429,7 @@ class FabClient {
         errors.add('${url.host}: HTTP ${r.statusCode}');
         continue;
       }
-      if (sha1.convert(r.bodyBytes).toString() != info.manifestHash) {
+      if (sha1Of(r.bodyBytes).toString() != info.manifestHash) {
         errors.add('${url.host}: SHA-1 mismatch');
         continue;
       }

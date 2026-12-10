@@ -2,7 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:crypto/crypto.dart';
+import 'sha1.dart';
 
 const _manifestMagic = 0x44BEC00C;
 const _chunkMagic = 0xB1FE3AA2;
@@ -329,7 +329,7 @@ Manifest _parseBinary(Uint8List bytes) {
     headerSize + sizeCompressed,
   );
   if (storedAs & 1 != 0) body = _inflate(body, sizeUncompressed);
-  if (body.length != sizeUncompressed || sha1.convert(body) != Digest(sha)) {
+  if (body.length != sizeUncompressed || sha1Of(body) != Digest(sha)) {
     throw const FormatException('manifest body hash mismatch');
   }
 

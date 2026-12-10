@@ -4,12 +4,12 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
-import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 
 import 'common.dart';
 import 'manifest.dart';
+import 'sha1.dart';
 
 const _partSuffix = '.avpart';
 
@@ -161,7 +161,7 @@ Future<DownloadResult> download(
     final file = File(local(f.path));
     if (await file.exists() &&
         await file.length() == f.size &&
-        await sha1.bind(file.openRead()).first == Digest(f.sha1)) {
+        await sha1OfFile(file) == Digest(f.sha1)) {
       done += f.size;
       report(null);
       final stale = File('${file.path}$_partSuffix');
@@ -238,11 +238,10 @@ Future<void> _assemble(
     );
     var open = true;
     var counted = 0;
-    final digest = _DigestSink();
-    final hasher = sha1.startChunkedConversion(digest);
+    final hasher = Sha1Hasher();
     try {
       if (resumed) {
-        await tmp.openRead().forEach(hasher.add);
+        await tmp.openRead().forEach((b) => hasher.add(b as Uint8List));
         counted = await raf.length();
         progress(counted, f.path);
       }
@@ -280,10 +279,9 @@ Future<void> _assemble(
         progress(part.size, f.path);
         counted += part.size;
       }
-      hasher.close();
       open = false;
       await raf.close();
-      if (digest.value != Digest(f.sha1)) {
+      if (hasher.finish() != Digest(f.sha1)) {
         await tmp.delete();
         if (resumed) throw _Restart(i, counted);
         throw StateError('SHA-1 mismatch for ${f.path}');
@@ -421,7 +419,7 @@ class _ChunkFetcher {
             into: out,
           );
           final want = chunk.sha1;
-          if (want != null && sha1.convert(data) != Digest(want)) {
+          if (want != null && sha1Of(data) != Digest(want)) {
             throw const FormatException('chunk SHA-1 mismatch');
           }
           _give(data.buffer == buffer.buffer ? out : buffer);
@@ -471,14 +469,4 @@ Future<Uint8List> _get(
   }
   if (n != size) throw StateError('chunk truncated');
   return out;
-}
-
-class _DigestSink implements Sink<Digest> {
-  Digest? value;
-
-  @override
-  void add(Digest data) => value = data;
-
-  @override
-  void close() {}
 }

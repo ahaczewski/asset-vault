@@ -1,8 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:crypto/crypto.dart';
 import 'package:asset_vault/epic/epic.dart';
+import 'package:asset_vault/epic/sha1.dart';
 import 'package:path/path.dart' as p;
 
 import 'store.dart';
@@ -218,7 +218,7 @@ Future<AssetPackPlan> planAssetPack(
     if (!await dest.exists()) {
       add.add(f.path);
     } else if (await dest.length() == f.size &&
-        await sha1.bind(dest.openRead()).first == Digest(f.sha1)) {
+        await sha1OfFile(dest) == Digest(f.sha1)) {
       unchanged.add(f.path);
     } else {
       overwrite.add(f.path);
