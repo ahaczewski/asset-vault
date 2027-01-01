@@ -37,7 +37,7 @@ dependencies:
   http: ^1.6.0
   crypto: ^3.0.8
   path: ^1.9.1
-  flutter_widget_from_html_core: ^0.17.4
+  flutter_widget_from_html_core: ^0.18.0
   material_ui: ^1.13.0
 
 dev_dependencies:
